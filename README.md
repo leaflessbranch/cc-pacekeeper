@@ -39,11 +39,10 @@ Presence probes are Linux-only for now (macOS support is deferred for lack of a 
 
 ### New in v0.6
 
-- **Injection-hardened cron auto-approval** — the plugin's own keepalive/wake cron jobs are auto-approved only when the *entire* payload matches the plugin's scheduling templates (cron shape, recurring flag, marker position, length cap), not when a prompt merely mentions a marker; `CronDelete` is auto-approved only for job ids the plugin itself scheduled. Anything else falls through to the normal permission prompt.
-- **Need-based keepalive** — the idle cache-warming cron only schedules while a checkpoint lane or paused handoff is pending (`keepalive.require_pending`, default true).
+- **Injection-hardened auto-approval** — the plugin's own wake cron job is auto-approved only when the *entire* payload matches the plugin's scheduling template (cron shape, recurring flag, marker position, length cap), not when a prompt merely mentions a marker; `CronDelete` is auto-approved only for job ids the plugin itself scheduled; the keepalive waiter only as its exact background command. Anything else falls through to the normal permission prompt.
+- **Need-based keepalive** — the idle waiter only starts while a checkpoint lane or paused handoff is pending (`keepalive.require_pending`, default true).
 - **macOS fixes + CI** — three latent macOS bugs fixed (background refresh, live-session counting, symlinked `/tmp`); the suite is enforced green on ubuntu + macos via GitHub Actions.
 - **Doctor grows** — hook-crash breadcrumbs, version-skew detection, cache format-drift checks, `--transcript` probe.
-- **Calmer keepalive suppression (0.6.1)** — when a keepalive ping races with active use, the unavoidable hook-block banner is all the plugin can restyle; its reason now rotates through a set of dry, plainly-intentional one-liners (clock-derived, no persisted state) instead of one terse string that read like an error.
 
 ### New in v0.5
 
@@ -62,7 +61,7 @@ Presence probes are Linux-only for now (macOS support is deferred for lack of a 
 ### New in v0.3
 
 - **Named checkpoint lanes** — checkpoints are keyed by a lane name (default: the sanitized git branch; `save --name` overrides). Saving supersedes only the same lane, so parallel efforts — including in separate worktrees — each keep an active, independently resumable checkpoint. `resume <name>` / `peek <name>` (non-mutating preview) / `resume --worktree` to re-enter or recreate the lane's worktree.
-- **AFK cache keepalive** — Claude schedules a single recurring cron job (once per session) to keep the prompt cache warm. Pings are suppressed hook-side while you're active (zero context cost) and pass through only while you're actually idle; after `keepalive.max_idle_hours` (default 12) of continuous idleness the job is torn down. Jobs are deduped via a CronList-first check, since cron jobs survive `/clear`. Auto-disabled when drawing on usage credits, where the cache TTL is short anyway. Since 0.6, keepalive is need-based by default: it only schedules while a checkpoint lane or paused handoff is pending (config: keepalive.require_pending).
+- **AFK cache keepalive** — Claude starts one idle waiter per session as a background Bash task (`bin/pacekeeper-idle-wait`). It exits only after `keepalive.interval_min` minutes (default 30) with no activity in the session, and its completion notification wakes the session for one single-word turn that keeps the prompt cache warm and restarts the waiter. It cannot fire while you're working, so there is no hook block and no "A hook blocked your prompt" notification; this works in both the CLI and the desktop app. After `keepalive.max_idle_hours` (default 12) of continuous idleness the waiter is not restarted. Auto-disabled when drawing on usage credits, where the cache TTL is short anyway. Need-based by default: it only runs while a checkpoint lane or paused handoff is pending (config: keepalive.require_pending). Up to 0.10.0, keepalive was a recurring cron job; a leftover one is deleted at the next turn end.
 
 ### New in v0.2
 

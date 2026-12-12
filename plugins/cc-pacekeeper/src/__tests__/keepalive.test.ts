@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { KEEPALIVE_MARKER, keepaliveDirective, keepaliveStateFromCrons, onUsageCredits, scanKeepaliveState } from '../keepalive';
+import { KEEPALIVE_MARKER, keepaliveDirective, keepaliveStateFromCrons, onUsageCredits, scanKeepaliveState, scanLegacyKeepaliveCron } from '../keepalive';
 import { DEFAULT_CONFIG } from '../config';
 import type { Snapshot } from '../thresholds';
 
@@ -72,6 +72,18 @@ function snapWith(readings: Snapshot['readings'], extra?: Snapshot['extraUsage']
     return { readings, maxLevel: 'none', extraUsage: extra };
 }
 
+describe('scanLegacyKeepaliveCron', () => {
+    test('only a recurring marker CronCreate is a legacy keepalive job', () => {
+        const oneShot = transcript([cronCreate('tu-1', true, '2026-07-04T10:00:00Z'), createResult('tu-1', 'abc12345')]);
+        expect(scanLegacyKeepaliveCron(oneShot).hasPending).toBe(false);
+        const recurring = transcript([{
+            type: 'assistant', timestamp: '2026-07-04T10:00:00Z',
+            message: { content: [{ type: 'tool_use', id: 'tu-2', name: 'CronCreate', input: { cron: '13,43 * * * *', recurring: true, prompt: `${KEEPALIVE_MARKER} warm` } }] }
+        }, createResult('tu-2', 'def67890')]);
+        expect(scanLegacyKeepaliveCron(recurring)).toMatchObject({ hasPending: true, pendingTaskId: 'def67890' });
+    });
+});
+
 describe('onUsageCredits', () => {
     test('true when extra enabled and a plan meter maxed', () => {
         const s = snapWith([{ meter: 'five_hour', percent: 100, level: 'critical' }], { enabled: true });
@@ -89,86 +101,64 @@ describe('onUsageCredits', () => {
 
 describe('keepaliveDirective', () => {
     const base = snapWith([{ meter: 'five_hour', percent: 40, level: 'none' }]);
+    const waiter = { command: '"/plugin/bin/pacekeeper-idle-wait" --session s1', description: `${KEEPALIVE_MARKER} idle waiter` };
+    const none = { hasPending: false };
+    const args = (over: Record<string, unknown> = {}) => ({ cfg: DEFAULT_CONFIG, snap: base, waiterAlive: false, legacyCron: none, waiter, ...over });
 
-    // The directive ensures a single recurring keepalive job exists. There is
-    // no staleness/freshness window any more: hasPending is the only signal,
-    // reconstructed from the transcript (create not yet deleted).
-
-    test('no pending → schedule directive (recurring)', () => {
-        const d = keepaliveDirective({ cfg: DEFAULT_CONFIG, snap: base, state: { hasPending: false }, nowMs: 0 });
-        expect(d.directive).toContain('CronCreate');
-        expect(d.directive).toContain('recurring: true');
-        expect(d.directive).toContain(KEEPALIVE_MARKER);
+    test('no waiter running → start-waiter directive with the exact command and description', () => {
+        const d = keepaliveDirective(args()).directive!;
+        expect(d).toContain('run_in_background: true');
+        expect(d).toContain(waiter.command);
+        expect(d).toContain(`description "${waiter.description}"`);
+        expect(d.startsWith(KEEPALIVE_MARKER)).toBe(true);
+        // Keepalive no longer schedules cron jobs.
+        expect(d).not.toContain('CronCreate');
     });
 
-    test('directive instructs CronList-first dedupe (jobs outlive /clear)', () => {
-        const d = keepaliveDirective({ cfg: DEFAULT_CONFIG, snap: base, state: { hasPending: false }, nowMs: 0 });
-        expect(d.directive).toContain('CronList');
-        expect(d.directive).toContain('do NOT create another');
-        expect(d.directive).toContain('CronDelete');
-        // */N minute steps fire at uneven wall-clock gaps — steer to fixed marks.
-        expect(d.directive).toContain('fixed minute marks');
+    test('a live waiter → nothing', () => {
+        expect(keepaliveDirective(args({ waiterAlive: true })).directive).toBeNull();
     });
 
-    test('pending → nothing, regardless of age (no staleness escape)', () => {
-        const now = Date.parse('2026-07-04T10:00:00Z');
-        const d = keepaliveDirective({
-            cfg: DEFAULT_CONFIG, snap: base,
-            // Deliberately very old createdAt — must still suppress; there is no
-            // staleness window that re-triggers a schedule directive.
-            state: { hasPending: true, pendingTaskId: 'abc12345', createdAt: '2020-01-01T00:00:00Z' },
-            nowMs: now
-        });
-        expect(d.directive).toBeNull();
+    test('a legacy recurring cron is deleted, by id when known', () => {
+        const d = keepaliveDirective(args({ waiterAlive: true, legacyCron: { hasPending: true, pendingTaskId: 'abc12345' } })).directive!;
+        expect(d).toContain('CronDelete');
+        expect(d).toContain('abc12345');
+        expect(d).not.toContain('run_in_background');
     });
 
-    test('pending with unrecoverable id/createdAt → still nothing', () => {
-        const now = Date.parse('2026-07-04T10:00:00Z');
-        const d = keepaliveDirective({
-            cfg: DEFAULT_CONFIG, snap: base,
-            state: { hasPending: true },
-            nowMs: now
-        });
-        expect(d.directive).toBeNull();
+    test('a legacy cron is deleted even when keepalive itself is off', () => {
+        const cfg = { ...DEFAULT_CONFIG, keepalive: { ...DEFAULT_CONFIG.keepalive, enabled: false } };
+        const d = keepaliveDirective(args({ cfg, legacyCron: { hasPending: true } })).directive!;
+        expect(d).toContain('CronList');
+        expect(d).toContain('CronDelete');
+        expect(d).not.toContain('run_in_background');
     });
 
-    test('deleted job id → hasPending false → directive emitted', () => {
-        const d = keepaliveDirective({
-            cfg: DEFAULT_CONFIG, snap: base,
-            state: { hasPending: false },
-            nowMs: Date.now()
-        });
-        expect(d.directive).toContain('CronCreate');
+    test('legacy cron and no waiter → both instructions', () => {
+        const d = keepaliveDirective(args({ legacyCron: { hasPending: true, pendingTaskId: 'abc12345' } })).directive!;
+        expect(d).toContain('CronDelete');
+        expect(d).toContain('run_in_background: true');
     });
 
-    test('never emits a cancel directive', () => {
-        const d = keepaliveDirective({ cfg: DEFAULT_CONFIG, snap: base, state: { hasPending: true, pendingTaskId: 'abc12345', createdAt: new Date().toISOString() }, nowMs: Date.now() });
-        // pending → null; and even when it does emit, it's a schedule, never a delete.
-        if (d.directive) expect(d.directive).not.toContain('CronDelete');
-    });
-
-    test('require_pending suppresses the schedule directive when no work is pending', () => {
+    test('require_pending suppresses the waiter when no work is pending', () => {
         const cfg = { ...DEFAULT_CONFIG, keepalive: { ...DEFAULT_CONFIG.keepalive, require_pending: true } };
-        const d = keepaliveDirective({ cfg, snap: base, state: { hasPending: false }, nowMs: 0, hasPendingWork: false });
-        expect(d.directive).toBeNull();
+        expect(keepaliveDirective(args({ cfg, hasPendingWork: false })).directive).toBeNull();
     });
 
-    test('require_pending allows the directive when work is pending or unknown', () => {
+    test('require_pending allows the waiter when work is pending or unknown', () => {
         const cfg = { ...DEFAULT_CONFIG, keepalive: { ...DEFAULT_CONFIG.keepalive, require_pending: true } };
-        expect(keepaliveDirective({ cfg, snap: base, state: { hasPending: false }, nowMs: 0, hasPendingWork: true }).directive).not.toBeNull();
-        expect(keepaliveDirective({ cfg, snap: base, state: { hasPending: false }, nowMs: 0 }).directive).not.toBeNull();
+        expect(keepaliveDirective(args({ cfg, hasPendingWork: true })).directive).not.toBeNull();
+        expect(keepaliveDirective(args({ cfg })).directive).not.toBeNull();
     });
 
     test('disabled config → nothing', () => {
         const cfg = { ...DEFAULT_CONFIG, keepalive: { ...DEFAULT_CONFIG.keepalive, enabled: false } };
-        const d = keepaliveDirective({ cfg, snap: base, state: { hasPending: false }, nowMs: 0 });
-        expect(d.directive).toBeNull();
+        expect(keepaliveDirective(args({ cfg })).directive).toBeNull();
     });
 
     test('on usage credits → nothing', () => {
         const credits = snapWith([{ meter: 'five_hour', percent: 100, level: 'critical' }], { enabled: true });
-        const d = keepaliveDirective({ cfg: DEFAULT_CONFIG, snap: credits, state: { hasPending: false }, nowMs: 0 });
-        expect(d.directive).toBeNull();
+        expect(keepaliveDirective(args({ snap: credits })).directive).toBeNull();
     });
 });
 
@@ -183,6 +173,11 @@ describe('keepaliveStateFromCrons', () => {
             { id: 'cron-2', schedule: '13,43 * * * *', recurring: true, prompt: `${KEEPALIVE_MARKER} Keep the prompt cache warm.` }
         ];
         expect(keepaliveStateFromCrons(crons, KEEPALIVE_MARKER)).toEqual({ hasPending: true, pendingTaskId: 'cron-2' });
+    });
+
+    test('a one-shot marker cron (near-reset bridge) is not a legacy keepalive job', () => {
+        const crons = [{ id: 'cron-3', schedule: '7 14 12 12 *', recurring: false, prompt: `${KEEPALIVE_MARKER} reset the block` }];
+        expect(keepaliveStateFromCrons(crons, KEEPALIVE_MARKER)).toEqual({ hasPending: false });
     });
 
     test('not pending when no cron carries the marker at the start; malformed entries are skipped', () => {

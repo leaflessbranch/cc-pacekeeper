@@ -3,16 +3,17 @@ import { spawnSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { PING_SUPPRESSED_REASONS } from '../keepalive';
+import { WAITER_DESCRIPTION } from '../idle-wait';
 
 const TICK = path.join(import.meta.dir, '..', 'tick.ts');
 
 /**
- * A keepalive ping arrives as a UserPromptSubmit carrying the marker. It is a
- * system event, not user activity: it must not overwrite lastEventAt (which
- * would destroy the real idle-start time), must not surface a "you were away"
- * line. While the user is active, the ping is blocked hook-side (a `block`
- * decision) at zero context cost; while idle, guidance is passed through.
+ * A keepalive turn arrives as a UserPromptSubmit: the idle waiter's completion
+ * notification, or a prompt starting with the marker (legacy cron, bridge
+ * one-shot). It is a system event, not user activity: it must not overwrite
+ * lastEventAt (which would destroy the real idle-start time), must not surface
+ * a "you were away" line, and is never blocked — a block is shown to the user
+ * and pushed to every device by the desktop app.
  */
 const MARKER = '[pacekeeper-keepalive]';
 
@@ -61,13 +62,14 @@ describe('keepalive ping transparency', () => {
             prompt: `${MARKER} Cache-warming ping. Reply with a single word.`
         });
 
-        // No AFK line, no heartbeat, no cron mutation guidance. The ping passes
-        // through idle guidance — here 40m idle → passthrough, not blocked.
+        // No AFK line, no heartbeat. 40m idle → idle guidance, never a block.
+        // No pending work (require_pending default) → no waiter to start.
         expect(out).not.toContain('were away');
         expect(out).not.toContain('"decision":"block"');
         expect(out).toContain(MARKER);
         expect(out).toContain('idle');
-        expect(out).toContain('do NOT create or delete any cron jobs');
+        expect(out).toContain('Reply with a single word');
+        expect(out).not.toContain('run_in_background');
 
         // lastEventAt is preserved: the ping did not overwrite the idle-start.
         // The passthrough stamps keepalive.idleSince so idle time accumulates
@@ -79,9 +81,9 @@ describe('keepalive ping transparency', () => {
         fs.rmSync(home, { recursive: true, force: true });
     });
 
-    test('a ping with a small idle gap is blocked hook-side, no state mutation', () => {
+    test('a ping while the user is active is answered with one word, never blocked, no state mutation', () => {
         const home = seedSandbox();
-        // lastEventAt only 30s ago → user active again → block.
+        // lastEventAt only 30s ago → user active.
         const recent = Date.now() - 30_000;
         fs.writeFileSync(stateFile(home), JSON.stringify({
             'sess-1': { sessionStartedAt: recent - 60_000, lastEventAt: recent }
@@ -95,8 +97,9 @@ describe('keepalive ping transparency', () => {
         });
 
         const parsed = JSON.parse(out);
-        expect(parsed.decision).toBe('block');
-        expect(PING_SUPPRESSED_REASONS as readonly string[]).toContain(parsed.reason);
+        expect(parsed.decision).toBeUndefined();
+        expect(parsed.hookSpecificOutput.additionalContext).toContain('single word');
+        expect(parsed.hookSpecificOutput.additionalContext).not.toContain('run_in_background');
         // Still no state mutation.
         const state = JSON.parse(fs.readFileSync(stateFile(home), 'utf8'));
         expect(state['sess-1'].lastEventAt).toBe(recent);
@@ -104,7 +107,7 @@ describe('keepalive ping transparency', () => {
         fs.rmSync(home, { recursive: true, force: true });
     });
 
-    test('a ping after max_idle_hours tells Claude to delete the cron job', () => {
+    test('a ping after max_idle_hours stops the waiter chain and deletes a legacy cron', () => {
         const home = seedSandbox();
         // Realistic long-idle shape: earlier ping turns kept bumping lastEventAt
         // (only 40m ago), but idleSince — stamped by the first passthrough ping —
@@ -119,15 +122,26 @@ describe('keepalive ping transparency', () => {
             }
         }));
 
+        // A legacy recurring keepalive cron is still scheduled in this transcript.
+        const transcript = path.join(home, 't.jsonl');
+        fs.writeFileSync(transcript, [
+            { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'tu-1', name: 'CronCreate', input: { cron: '13,43 * * * *', recurring: true, prompt: `${MARKER} warm` } }] } },
+            { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'tu-1', content: 'Scheduled job abc12345.' }] } }
+        ].map(e => JSON.stringify(e)).join('\n') + '\n');
+
         const out = runTick(home, {
             session_id: 'sess-1',
             hook_event_name: 'UserPromptSubmit',
             cwd: path.join(home, 'proj'),
+            transcript_path: transcript,
             prompt: `${MARKER} Cache-warming ping.`
         });
 
         expect(out).toContain(MARKER);
+        expect(out).toContain('Do NOT restart the idle waiter');
         expect(out).toContain('CronDelete');
+        expect(out).toContain('abc12345');
+        expect(out).not.toContain('run_in_background');
         expect(out).toMatch(/idle over \d+ hours/);
 
         fs.rmSync(home, { recursive: true, force: true });
@@ -171,9 +185,9 @@ describe('keepalive ping transparency', () => {
             prompt: `examine this: "${MARKER} ping suppressed"`
         });
 
-        // Not treated as a ping: no block decision, no idle-gate cron guidance.
+        // Not treated as a ping: no block decision, no keepalive guidance.
         expect(out).not.toContain('"decision":"block"');
-        expect(out).not.toContain('do NOT create or delete any cron jobs');
+        expect(out).not.toContain('keepalive turn');
 
         // Real prompt: lastEventAt advances past the old idle-start, proving it
         // went through the normal per-prompt heartbeat path.
@@ -225,6 +239,67 @@ describe('keepalive ping transparency', () => {
 
         const state = JSON.parse(fs.readFileSync(stateFile(home), 'utf8'));
         expect(state['sess-1'].keepalive?.idleSince).toBeUndefined();
+
+        fs.rmSync(home, { recursive: true, force: true });
+    });
+
+    const wake = (summary: string) => [
+        '<task-notification>',
+        '<task-id>bknnqb0ue</task-id>',
+        '<output-file>/tmp/tasks/bknnqb0ue.output</output-file>',
+        '<status>completed</status>',
+        `<summary>${summary}</summary>`,
+        '</task-notification>'
+    ].join('\n');
+
+    test('the idle waiter\'s wake restarts the waiter in the same turn, without touching idle state', () => {
+        const home = seedSandbox();
+        // Pending work, so require_pending (default) wants keepalive.
+        const ckpt = path.join(home, 'proj', '.claude-checkpoints');
+        fs.mkdirSync(ckpt, { recursive: true });
+        fs.writeFileSync(path.join(ckpt, 'default-2026-07-04T10-00-00.md'),
+            '---\nstatus: active\ncreated_at: 2026-07-04T10:00:00.000Z\n---\n\nwork in progress\n');
+        const idleStart = Date.now() - 31 * 60_000;
+        fs.writeFileSync(stateFile(home), JSON.stringify({
+            'sess-1': { sessionStartedAt: idleStart - 60_000, lastEventAt: idleStart }
+        }));
+
+        const out = runTick(home, {
+            session_id: 'sess-1',
+            hook_event_name: 'UserPromptSubmit',
+            cwd: path.join(home, 'proj'),
+            prompt: wake(`Background command "${WAITER_DESCRIPTION}" completed (exit code 0)`)
+        });
+
+        expect(out).not.toContain('were away');
+        expect(out).toContain('keepalive turn');
+        expect(out).toContain('run_in_background: true');
+        expect(out).toContain('--session sess-1');
+        expect(out).toContain('Then reply with a single word');
+        const state = JSON.parse(fs.readFileSync(stateFile(home), 'utf8'));
+        expect(state['sess-1'].lastEventAt).toBe(idleStart);
+        expect(state['sess-1'].keepalive.idleSince).toBe(idleStart);
+
+        fs.rmSync(home, { recursive: true, force: true });
+    });
+
+    test('a wake batched with a real message is handled as a real prompt', () => {
+        const home = seedSandbox();
+        const idleStart = Date.now() - 31 * 60_000;
+        fs.writeFileSync(stateFile(home), JSON.stringify({
+            'sess-1': { sessionStartedAt: idleStart - 60_000, lastEventAt: idleStart }
+        }));
+
+        const out = runTick(home, {
+            session_id: 'sess-1',
+            hook_event_name: 'UserPromptSubmit',
+            cwd: path.join(home, 'proj'),
+            prompt: `${wake(`Background command "${WAITER_DESCRIPTION}" completed (exit code 0)`)}\nalso, what's next?`
+        });
+
+        expect(out).not.toContain('keepalive turn');
+        const state = JSON.parse(fs.readFileSync(stateFile(home), 'utf8'));
+        expect(state['sess-1'].lastEventAt).toBeGreaterThan(idleStart);
 
         fs.rmSync(home, { recursive: true, force: true });
     });

@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 import { bootstrapConfigIfMissing, isProjectDenied, loadConfig, type Config } from './config';
 import { contextPercent, readAutoCompactEnabled, readContextTokens, readMostRecentModel, resolveUsableContextWindow } from './ctx-tokens';
-import { emitAdditionalContext, emitBlock, emitEmpty, readStdinJson } from './hook-io';
+import { emitAdditionalContext, emitEmpty, readStdinJson, type HookStdin } from './hook-io';
 import { recordCrash } from './crash-log';
 import { lookupRoot } from './resolve-root';
 import { laneOf, listActive, newestSince } from './checkpoint';
@@ -18,7 +18,8 @@ import {
     type MeterReading,
     type Snapshot
 } from './thresholds';
-import { keepaliveDirective, keepaliveStateFromCrons, scanKeepaliveState, scanMarkerCreates, pingGate, pingSuppressedReason, KEEPALIVE_MARKER } from './keepalive';
+import { keepaliveDirective, keepaliveStateFromCrons, scanLegacyKeepaliveCron, scanMarkerCreates, pingGate, legacyCronDeleteText, KEEPALIVE_MARKER } from './keepalive';
+import { isKeepaliveWakeNotification, isValidSessionId, isWaiterAlive, waiterCommand, WAITER_DESCRIPTION } from './idle-wait';
 import { levelGt, peekLevel, shouldInjectAndRecord, stateKey, type Level, type Meter } from './state';
 import { touchSession, updateSession, getSessionEntry, type SessionEntry } from './session-state';
 import { detectAfkReturn, formatTimeSegment } from './timeline';
@@ -111,50 +112,17 @@ async function main(): Promise<void> {
         return;
     }
 
-    // ── Keepalive pings are system events, not user activity. A ping arrives as
-    //    a UserPromptSubmit carrying the marker; if we let it fall through it
-    //    would overwrite lastEventAt (destroying the real idle-start time) and
-    //    surface a bogus "you were away" line. Short-circuit before any state
-    //    mutation so the ping is transparent to idle tracking. Main thread only
-    //    — subagents never see UserPromptSubmit (no user prompts at that depth). ──
-    if (isMainThread && event === 'UserPromptSubmit' && promptStartsWithMarker(stdin.prompt, KEEPALIVE_MARKER)) {
-        // The ping is where idle is actually measurable. Read (don't mutate) the
-        // session entry: gap = now - lastEventAt is the true idle time.
-        const entry = getSessionEntry(sessionId);
-        if (entry) {
-            const gapMs = Date.now() - entry.lastEventAt;
-            const gate = pingGate(gapMs, cfg);
-            if (gate === 'block') {
-                // User is active — suppress the ping hook-side. Zero context cost.
-                // The recurring job persists; nothing to reschedule or delete.
-                emitBlock(pingSuppressedReason(Date.now()));
-                return;
-            }
-            // Total idle accumulates across ping turns: each passthrough ping
-            // ends in a Stop that bumps lastEventAt, so gapMs alone tops out
-            // around interval_min. Anchor to the first idle moment instead.
-            const idleSince = entry.keepalive?.idleSince ?? entry.lastEventAt;
-            const idleMs = Date.now() - idleSince;
-            updateSession(sessionId, Date.now(), { keepalive: { ...entry.keepalive, idleSince } });
-            const maxIdleMs = cfg.keepalive.max_idle_hours * 3600_000;
-            if (idleMs > maxIdleMs) {
-                const hours = Math.floor(idleMs / 3600_000);
-                const idleLabel = hours >= 1 ? `${hours} hours` : `${Math.floor(idleMs / 60_000)} minutes`;
-                const state = stdin.transcript_path ? scanKeepaliveState(stdin.transcript_path) : { hasPending: false };
-                const jobRef = state.pendingTaskId
-                    ? `the keepalive cron job with id ${state.pendingTaskId}`
-                    : `the keepalive cron job whose prompt contains ${KEEPALIVE_MARKER} (use CronList to find it)`;
-                const guidance = `${KEEPALIVE_MARKER} User has been idle over ${idleLabel}. Delete ${jobRef} via CronDelete, then reply with a single word.`;
-                emitAdditionalContext(event, guidance);
-                return;
-            }
-            const mins = cfg.keepalive.interval_min;
-            const idleMin = Math.floor(idleMs / 60_000);
-            const guidance = `${KEEPALIVE_MARKER} User idle ${idleMin}m. Reply with a single word; the recurring keepalive job stays scheduled every ~${mins}m — do NOT create or delete any cron jobs.`;
-            emitAdditionalContext(event, guidance);
-            return;
-        }
-        emitEmpty();
+    // ── Keepalive turns are system events, not user activity. One arrives as
+    //    the idle waiter's task-completion notification (or, from a legacy
+    //    cron or the near-reset bridge's one-shot, as a prompt starting with
+    //    the marker). Letting it fall through would overwrite lastEventAt
+    //    (destroying the real idle-start time) and surface a bogus "you were
+    //    away" line. Short-circuit before any state mutation so the turn is
+    //    transparent to idle tracking. Main thread only — subagents never see
+    //    UserPromptSubmit (no user prompts at that depth). ──
+    if (isMainThread && event === 'UserPromptSubmit'
+        && (isKeepaliveWakeNotification(stdin.prompt) || promptStartsWithMarker(stdin.prompt, KEEPALIVE_MARKER))) {
+        emitAdditionalContext(event, keepaliveTurnGuidance(stdin, cfg, sessionId, cwd));
         return;
     }
 
@@ -453,34 +421,35 @@ async function main(): Promise<void> {
             }
         }
 
-        // Stop fires at every turn-end. Ensure a keepalive job exists —
-        // idempotently, so it emits at most once per interval, not every turn.
-        // Main thread only: subagents have no idle concept of their own.
-        // Debounced hook-side too: if Claude ignores the directive (no CronCreate
-        // shows up in the transcript), keepaliveDirective alone would re-emit on
-        // every single Stop forever, so also gate on time since the last actual
-        // emission.
+        // Stop fires at every turn-end. Ensure an idle waiter runs (and a
+        // legacy keepalive cron is deleted) — idempotently, so it emits at most
+        // once per interval, not every turn. Main thread only: subagents have no
+        // idle concept of their own. Debounced hook-side too: if Claude ignores
+        // the directive (no waiter starts), keepaliveDirective alone would
+        // re-emit on every single Stop forever, so also gate on time since the
+        // last actual emission.
         // Don't re-arm a job that the give-up path just tore down: while
         // keepalive.idleSince shows idleness past max_idle_hours, the teardown
-        // turn's own Stop would otherwise immediately re-emit the schedule
-        // directive (hasPending is false right after the CronDelete), looping
-        // schedule → give-up → reschedule for as long as the user is away.
+        // turn's own Stop would otherwise immediately re-emit the start
+        // directive (no waiter is alive after the give-up turn), looping
+        // start → give-up → restart for as long as the user is away.
         // The next real prompt clears idleSince and re-enables keepalive.
         if (isMainThread) {
             const idleSince = sessionEntry.keepalive?.idleSince;
             const gaveUp = idleSince !== undefined
                 && nowMs - idleSince > cfg.keepalive.max_idle_hours * 3600_000;
-            if (stdin.transcript_path && !gaveUp) {
+            if (stdin.transcript_path && !gaveUp && isValidSessionId(sessionId)) {
                 const lastDirectiveAt = sessionEntry.lastKeepaliveDirectiveAt ?? 0;
                 const debounceDue = nowMs - lastDirectiveAt >= cfg.keepalive.interval_min * 60_000;
                 if (debounceDue) {
                     const hasPendingWork = listActive(lookupRootFor(cwd), cfg.checkpoint_dir_name).length > 0
                         || listHandoffs(lookupRootFor(cwd), cfg.checkpoint_dir_name).length > 0;
                     const ka = keepaliveDirective({
-                        cfg, snap,
+                        cfg, snap, hasPendingWork,
+                        waiterAlive: isWaiterAlive(sessionId),
                         // Harness registry first (survives /clear + resume); transcript scan as fallback.
-                        state: keepaliveStateFromCrons(stdin.session_crons, KEEPALIVE_MARKER) ?? scanKeepaliveState(stdin.transcript_path),
-                        nowMs, hasPendingWork
+                        legacyCron: keepaliveStateFromCrons(stdin.session_crons, KEEPALIVE_MARKER) ?? scanLegacyKeepaliveCron(stdin.transcript_path),
+                        waiter: { command: waiterCommand(sessionId), description: WAITER_DESCRIPTION }
                     });
                     if (ka.directive) {
                         if (stopLines.length > 0) stopLines.push('');
@@ -500,6 +469,64 @@ async function main(): Promise<void> {
     } else {
         emitAdditionalContext(event || 'UnknownEvent', fullText);
     }
+}
+
+/**
+ * Guidance for a keepalive turn (see the UserPromptSubmit short-circuit in
+ * main). Reads the session entry and stamps only keepalive.idleSince.
+ *
+ * - User active (the waiter cannot fire then, but a legacy cron or a duplicate
+ *   waiter's early exit can): one cheap word. Never a hook block — Claude Code
+ *   always shows a block, and the desktop app pushes it to every device.
+ * - Idle: restart the waiter in this same turn, so Stop needn't re-open it.
+ * - Idle past max_idle_hours: one word, no restart; the next real prompt
+ *   clears idleSince and Stop re-arms.
+ */
+function keepaliveTurnGuidance(stdin: HookStdin, cfg: ReturnType<typeof loadConfig>, sessionId: string, cwd: string): string {
+    const entry = getSessionEntry(sessionId);
+    if (!entry) return '';
+    const nowMs = Date.now();
+    const legacy = stdin.transcript_path ? scanLegacyKeepaliveCron(stdin.transcript_path) : { hasPending: false };
+    if (pingGate(nowMs - entry.lastEventAt, cfg) === 'block') {
+        const lines = [`${KEEPALIVE_MARKER} Keepalive turn while the user is active. Reply with a single word; start no waiter.`];
+        if (legacy.hasPending) lines.push(legacyCronDeleteText(legacy));
+        return lines.join('\n');
+    }
+    // Total idle accumulates across keepalive turns: each one ends in a Stop
+    // that bumps lastEventAt, so the gap alone tops out around interval_min.
+    // Anchor to the first idle moment instead.
+    const idleSince = entry.keepalive?.idleSince ?? entry.lastEventAt;
+    const idleMs = nowMs - idleSince;
+    updateSession(sessionId, nowMs, { keepalive: { ...entry.keepalive, idleSince } });
+
+    if (idleMs > cfg.keepalive.max_idle_hours * 3600_000) {
+        const hours = Math.floor(idleMs / 3600_000);
+        const idleLabel = hours >= 1 ? `${hours} hours` : `${Math.floor(idleMs / 60_000)} minutes`;
+        const lines = [`${KEEPALIVE_MARKER} User has been idle over ${idleLabel}. Do NOT restart the idle waiter.`];
+        if (legacy.hasPending) lines.push(legacyCronDeleteText(legacy));
+        lines.push('Then reply with a single word.');
+        return lines.join('\n');
+    }
+
+    const lines = [`${KEEPALIVE_MARKER} User idle ${Math.floor(idleMs / 60_000)}m — keepalive turn.`];
+    if (isValidSessionId(sessionId)) {
+        const root = lookupRootFor(cwd);
+        const hasPendingWork = listActive(root, cfg.checkpoint_dir_name).length > 0
+            || listHandoffs(root, cfg.checkpoint_dir_name).length > 0;
+        const ka = keepaliveDirective({
+            cfg, hasPendingWork,
+            snap: computeSnapshot({ contextPercent: null, usage: readUsageCacheFile() }, cfg),
+            waiterAlive: isWaiterAlive(sessionId),
+            legacyCron: legacy,
+            waiter: { command: waiterCommand(sessionId), description: WAITER_DESCRIPTION }
+        });
+        if (ka.directive) {
+            lines.push(ka.directive);
+            updateSession(sessionId, nowMs, { lastKeepaliveDirectiveAt: nowMs });
+        }
+    }
+    lines.push(lines.length > 1 ? 'Then reply with a single word.' : 'Reply with a single word.');
+    return lines.join('\n');
 }
 
 /**

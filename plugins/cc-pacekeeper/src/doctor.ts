@@ -4,6 +4,7 @@ import { configDir, configFile, configValidationIssues, loadConfig } from './con
 import { crashLogFile, readCrashLog } from './crash-log';
 import { autoCompactWindow, readContextTokens, readMostRecentModel } from './ctx-tokens';
 import { MODEL_INFO_CACHE_FILE, resolveModelInfoAuth } from './model-info';
+import { listWaiters } from './idle-wait';
 import { fuse, probeAll } from './presence';
 import { transcriptPathForSession } from './resolve-root';
 import { stateDir } from './state';
@@ -135,6 +136,26 @@ export async function runDoctor(opts: { network?: boolean; transcript?: string }
         });
     } else {
         checks.push({ name: 'presence probes', severity: 'ok', detail: 'disabled in config' });
+    }
+
+    // 7c. Keepalive idle waiters (src/idle-wait.ts). A stale entry is a waiter
+    // that died without cleaning up (e.g. SIGKILL): harmless, since liveness is
+    // checked by pid, but listed so a "keepalive never fires" report has a lead.
+    if (!cfg.keepalive.enabled) {
+        checks.push({ name: 'keepalive waiter', severity: 'ok', detail: 'keepalive disabled in config' });
+    } else {
+        const waiters = listWaiters();
+        const live = waiters.filter(w => w.alive);
+        const sid = process.env.CLAUDE_CODE_SESSION_ID;
+        const mine = sid ? (live.some(w => w.sessionId === sid) ? 'running for this session' : 'not running for this session') : null;
+        checks.push({
+            name: 'keepalive waiter', severity: 'ok',
+            detail: [
+                `${live.length} live, ${waiters.length - live.length} stale registry entr${waiters.length - live.length === 1 ? 'y' : 'ies'}`,
+                mine,
+                `fires after ${cfg.keepalive.interval_min}m idle${cfg.keepalive.require_pending ? ', only while a checkpoint lane or handoff is pending' : ''}`
+            ].filter(Boolean).join('; ')
+        });
     }
 
     // 8. Hook crashes (recorded by entrypoint catch handlers — see crash-log.ts).

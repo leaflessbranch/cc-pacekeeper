@@ -34,7 +34,7 @@
         ]
       },
       {
-        "matcher": "CronCreate|CronDelete",
+        "matcher": "CronCreate|CronDelete|Bash",
         "hooks": [
           {
             "type": "command",

@@ -6,6 +6,36 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- **Keepalive no longer uses a cron job.** A recurring cron fires on the clock,
+  so it also fired while you were working, and the only way to drop those pings
+  was a `UserPromptSubmit` block. Claude Code always shows a block, and the
+  desktop app pushes "A hook blocked your prompt" to every device, about twice
+  an hour per session. Keepalive is now an idle-gated background waiter
+  (`bin/pacekeeper-idle-wait`): Claude starts it as a background Bash task, it
+  exits only after `keepalive.interval_min` minutes with no activity, and its
+  completion notification wakes the session for one keepalive turn, which
+  restarts it. It cannot fire while you work, so nothing is blocked, and there
+  is no cron start-time jitter. Background Bash works in both the CLI and the
+  desktop app (plugin monitors do not start in the app).
+- `pacekeeper-approve` now also runs on `Bash` and auto-approves only the exact
+  waiter command (background, plugin path, well-formed session id). Recurring
+  keepalive `CronCreate` calls are no longer auto-approved.
+- A legacy recurring keepalive cron is deleted on the next turn end. One-shot
+  marker crons (the near-reset bridge's safety net) are left alone.
+- A keepalive prompt that still arrives while you are active (a legacy cron, a
+  bridge one-shot) is answered with one word instead of blocked.
+
+### Added
+
+- `doctor` reports keepalive waiters: live, stale, and whether one runs for the
+  current session.
+
+### Removed
+
+- The rotating "ping suppressed" block reasons and `emitBlock`.
+
 ## [0.10.0]
 
 The Claude plugin is unchanged in this release.

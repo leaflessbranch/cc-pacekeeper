@@ -4,13 +4,15 @@ import type { Config } from './config';
 import type { Snapshot } from './thresholds';
 
 /**
- * AFK cache keepalive. A single recurring cron job (scheduled once per session)
- * fires a trivial turn every ~interval_min minutes to keep the prompt cache
- * (and, near a 5h block boundary, the block) warm. Pings are gated hook-side:
- * blocked while the user is active, passed through while idle, and the job is
- * torn down after max_idle_hours. This module is the ground truth for "is a
- * keepalive scheduled": it reconstructs pending state from the transcript
- * rather than trusting mutable local state, so it survives restarts and crashes.
+ * AFK cache keepalive. While the user is idle, an idle-gated background waiter
+ * (src/idle-wait.ts) wakes the session for a trivial turn every
+ * ~interval_min minutes to keep the prompt cache (and, near a 5h block
+ * boundary, the block) warm; after max_idle_hours the waiter is not restarted.
+ *
+ * Keepalive used to be a recurring cron job. The cron scan below survives to
+ * find and delete those legacy jobs (and to approve their deletion): a cron
+ * fires while the user works too, and the hook could only drop those pings
+ * with a user-visible block.
  */
 
 export const KEEPALIVE_MARKER = '[pacekeeper-keepalive]';
@@ -92,7 +94,7 @@ function extractJobId(text: string): string | undefined {
  * best-effort correlate create→result→delete. When the id can't be recovered we
  * still report hasPending=true (marker present) but leave pendingTaskId unset.
  */
-export function scanMarkerCreates(transcriptPath: string, marker: string): KeepaliveState {
+export function scanMarkerCreates(transcriptPath: string, marker: string, opts: { recurringOnly?: boolean } = {}): KeepaliveState {
     let raw: string;
     try { raw = fs.readFileSync(transcriptPath, 'utf8'); } catch { return { hasPending: false }; }
 
@@ -111,7 +113,8 @@ export function scanMarkerCreates(transcriptPath: string, marker: string): Keepa
         for (const use of uses) {
             if (use.name === 'CronCreate') {
                 const prompt = use.input.prompt;
-                if (typeof prompt === 'string' && prompt.includes(marker)) {
+                if (typeof prompt === 'string' && prompt.includes(marker)
+                    && (!opts.recurringOnly || use.input.recurring === true)) {
                     markerCreates.push({ toolUseId: use.id, createdAt: ts });
                 }
             } else if (use.name === 'CronDelete') {
@@ -140,7 +143,14 @@ export function scanKeepaliveState(transcriptPath: string): KeepaliveState {
     return scanMarkerCreates(transcriptPath, KEEPALIVE_MARKER);
 }
 
-const SessionCronSchema = z.object({ id: z.string(), prompt: z.string().optional() });
+/** A legacy RECURRING keepalive cron, from the transcript (older Claude Code
+ * without session_crons). One-shot marker crons (the near-reset bridge's
+ * safety net) are not legacy keepalive and must survive the migration. */
+export function scanLegacyKeepaliveCron(transcriptPath: string): KeepaliveState {
+    return scanMarkerCreates(transcriptPath, KEEPALIVE_MARKER, { recurringOnly: true });
+}
+
+const SessionCronSchema = z.object({ id: z.string(), prompt: z.string().optional(), recurring: z.boolean().optional() });
 
 /**
  * KeepaliveState from the Stop hook's `session_crons` — the harness's own
@@ -155,6 +165,8 @@ export function keepaliveStateFromCrons(crons: unknown[] | undefined, marker: st
     for (const raw of crons) {
         const c = SessionCronSchema.safeParse(raw);
         if (!c.success) continue;
+        // One-shots (recurring: false) are not keepalive jobs to migrate.
+        if (c.data.recurring === false) continue;
         if ((c.data.prompt ?? '').trimStart().startsWith(marker)) {
             return { hasPending: true, pendingTaskId: c.data.id };
         }
@@ -180,8 +192,12 @@ export interface KeepaliveDecision {
 
 /**
  * At ping-fire time, idle is measurable: gapMs = now - lastEventAt is the true
- * gap since the last real event. Decide whether the ping should be suppressed
- * hook-side (user active — costs zero context) or passed through to Claude.
+ * gap since the last real event. 'block' means the user is active and the
+ * keepalive turn should be as cheap as possible; 'passthrough' means idle.
+ * Nothing is blocked hook-side any more: a UserPromptSubmit block is always
+ * shown to the user, and the desktop app pushes it to every device. The name
+ * is kept because the Codex package gates its queued pings on the same rule
+ * (tests/parity pins the two together).
  *
  * The gate is min(idle_threshold_min, interval_min * 0.8): normally the idle
  * threshold, but never above the ping interval itself, so a short interval_min
@@ -195,78 +211,52 @@ export function pingGate(gapMs: number, cfg: Config): 'block' | 'passthrough' {
     return gapMs < thresholdMin * 60_000 ? 'block' : 'passthrough';
 }
 
-/**
- * Block-reason strings shown when a keepalive ping is suppressed because the
- * user is active. Claude Code renders the block as an alarming yellow "operation
- * blocked by hook" banner that the plugin can't restyle — so the wording carries
- * the whole "this is routine, nothing is broken" message. Rotated for variety.
- *
- * Every line must keep the [pacekeeper] status marker but must NOT start with the
- * KEEPALIVE_MARKER, or it would trip the prompt-start marker gates in tick.ts.
- */
-export const PING_SUPPRESSED_REASONS = [
-    "[pacekeeper] you're active. Ping dismissed with prejudice.",
-    "[pacekeeper] ping suppressed. You're alive. Good talk.",
-    "[pacekeeper] busy detected. ping yeeted.",
-    "[pacekeeper] keepalive ping: read, ignored. wai.",
-    "[pacekeeper] ping went to knock, you answered the door. nvm.",
-    "[pacekeeper] ping suppressed — this is not the error you're looking for.",
-    "[pacekeeper] you're awake, so this ping can go home.",
-    "[pacekeeper] ping suppressed. all systems nominal, carry on.",
-    "[pacekeeper] ping suppressed. touch grass? no — you're touching keyboard.",
-    "[pacekeeper] you're typing, I checked. ping returned to sender.",
-    "[pacekeeper] ping self-destructed on contact with a live user.",
-    "[pacekeeper] no pulse check needed, pulse detected. ping voided.",
-    "[pacekeeper] ping suppressed. working as designed, unlike most things."
-] as const;
-
-/**
- * Pick a suppression reason. Pure and state-free by design: the block path in
- * tick.ts deliberately mutates no state, so rotation is derived from the clock
- * (pings fire minutes apart → the minute bucket varies between them) rather than
- * a persisted counter. Deterministic in `now`, so it unit-tests cleanly.
- */
-export function pingSuppressedReason(now: number): string {
-    const i = Math.floor(now / 60_000) % PING_SUPPRESSED_REASONS.length;
-    return PING_SUPPRESSED_REASONS[i]!;
+/** Instruction to delete a legacy recurring keepalive cron job. */
+export function legacyCronDeleteText(state: KeepaliveState): string {
+    const ref = state.pendingTaskId
+        ? `the recurring keepalive cron job with id ${state.pendingTaskId}`
+        : `the recurring cron job whose prompt starts with ${KEEPALIVE_MARKER} (use CronList to find it)`;
+    return `${KEEPALIVE_MARKER} Keepalive no longer uses cron: delete ${ref} via CronDelete.`;
 }
 
 /**
- * Ensure a keepalive job exists. Emits a schedule directive when none is
- * pending, and null otherwise. The job is recurring (scheduled once per
- * session) so there is no reschedule/cancel churn — pings just fire on their
- * own cadence and are gated hook-side (see pingGate) rather than by Claude
- * deciding whether to reschedule.
+ * Ensure exactly one idle waiter runs, and migrate a legacy keepalive cron.
+ * Returns the directive text, or null when nothing needs doing.
  *
- * Called on Stop, which fires every turn-end. The idempotency (pending → null)
- * is what keeps it from re-emitting on every turn during active work; tick.ts
- * additionally debounces emission by interval_min so an ignored directive
- * doesn't re-fire every Stop forever.
+ * Called on Stop (every turn-end) and on the keepalive wake turn itself, so a
+ * fired waiter is restarted in the same turn rather than by re-opening the
+ * turn from Stop. `waiterAlive` is the idempotency: while one runs, nothing is
+ * emitted; tick.ts additionally debounces Stop emission by interval_min so an
+ * ignored directive doesn't re-fire every Stop forever.
+ *
+ * The legacy cron is deleted whatever the keepalive conditions: left alone it
+ * keeps firing on the clock, including while the user works.
  */
 export function keepaliveDirective(args: {
     cfg: Config;
     snap: Snapshot;
-    state: KeepaliveState;
-    nowMs: number;
+    waiterAlive: boolean;
+    legacyCron: KeepaliveState;
+    waiter: { command: string; description: string };
     hasPendingWork?: boolean;
 }): KeepaliveDecision {
-    const { cfg, snap, state } = args;
-    if (!cfg.keepalive.enabled) return { directive: null };
-    if (cfg.keepalive.require_pending && args.hasPendingWork === false) return { directive: null };
-    if (onUsageCredits(snap)) return { directive: null };
-    // Keepalive only makes sense with a readable subscription usage cache.
-    if (!snap.readings.some(r => r.meter === 'five_hour' || r.meter.startsWith('weekly'))) {
-        return { directive: null };
-    }
-    if (state.hasPending) return { directive: null };
+    const { cfg, snap } = args;
+    const parts: string[] = [];
+    if (args.legacyCron.hasPending) parts.push(legacyCronDeleteText(args.legacyCron));
 
-    const mins = cfg.keepalive.interval_min;
-    return {
-        directive: [
-            `${KEEPALIVE_MARKER} To keep the prompt cache warm while the user is idle, ensure a RECURRING keepalive job exists.`,
-            `First call CronList: if a recurring job whose prompt contains ${KEEPALIVE_MARKER} already exists, do NOT create another (and CronDelete extras so exactly one remains — jobs can outlive /clear, so CronList is the ground truth, not this conversation).`,
-            `Otherwise schedule one via CronCreate (recurring: true) firing every ~${mins} minutes — use fixed minute marks (e.g. "13,43 * * * *"), not a "*/N" minute step, which fires at uneven wall-clock gaps; its prompt MUST START WITH the literal marker ${KEEPALIVE_MARKER}.`,
-            `When it fires, reply with a single word and follow the injected pacekeeper guidance. Do not reschedule or recreate it on later turns.`
-        ].join(' ')
-    };
+    const wanted = cfg.keepalive.enabled
+        && !(cfg.keepalive.require_pending && args.hasPendingWork === false)
+        && !onUsageCredits(snap)
+        // Keepalive only makes sense with a readable subscription usage cache.
+        && snap.readings.some(r => r.meter === 'five_hour' || r.meter.startsWith('weekly'));
+    if (wanted && !args.waiterAlive) {
+        const mins = cfg.keepalive.interval_min;
+        parts.push([
+            `${KEEPALIVE_MARKER} To keep the prompt cache warm while the user is idle, start the keepalive idle waiter once:`,
+            `call Bash with run_in_background: true, description "${args.waiter.description}", and exactly this command: ${args.waiter.command}`,
+            `It exits only after ~${mins} minutes with no activity in this session; its completion notification wakes you for one keepalive turn.`,
+            'Do not poll it, read its output, or start a second one.'
+        ].join(' '));
+    }
+    return { directive: parts.length > 0 ? parts.join('\n') : null };
 }
