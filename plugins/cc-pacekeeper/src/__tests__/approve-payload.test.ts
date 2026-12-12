@@ -40,6 +40,13 @@ describe('keepalive idle waiter (Bash) validation', () => {
         expect(isAllow(run({ tool_name: 'Bash', tool_input: { command: cmd, run_in_background: true, description: WAITER_DESCRIPTION } }))).toBe(true);
     });
 
+    // The wake is recognised by this description, so a reworded one must reach
+    // the user rather than start a waiter whose wakes read as user activity.
+    test('rejects the waiter command with a reworded or missing description', () => {
+        expect(run({ tool_name: 'Bash', tool_input: { command: cmd, run_in_background: true, description: 'Start keepalive idle waiter' } })).toEqual({});
+        expect(run({ tool_name: 'Bash', tool_input: { command: cmd, run_in_background: true } })).toEqual({});
+    });
+
     test('rejects the waiter command in the foreground', () => {
         expect(run({ tool_name: 'Bash', tool_input: { command: cmd } })).toEqual({});
     });

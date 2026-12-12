@@ -22,10 +22,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   is no cron start-time jitter. Background Bash works in both the CLI and the
   desktop app (plugin monitors do not start in the app).
 - `pacekeeper-approve` now also runs on `Bash` and auto-approves only the exact
-  waiter command (background, plugin path, well-formed session id). Recurring
+  waiter command (background, plugin path, well-formed session id, the exact
+  instructed description). Recurring
   keepalive `CronCreate` calls are no longer auto-approved.
 - A legacy recurring keepalive cron is deleted on the next turn end. One-shot
   marker crons (the near-reset bridge's safety net) are left alone.
+- The wake is recognised by the waiter's description or, if Claude reworded
+  it, by the waiter's own output. Otherwise a reworded description would turn
+  every wake into user activity, and keepalive would never give up while you
+  are away.
+- The waiter counts subagent activity, so a long foreground subagent run does
+  not read as idle. Its lifetime cap applies only before the session's first
+  hook event, so a long stretch of work never ends it with a wake.
 - A keepalive prompt that still arrives while you are active (a legacy cron, a
   bridge one-shot) is answered with one word instead of blocked.
 

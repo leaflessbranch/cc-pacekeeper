@@ -2,7 +2,7 @@
 import { loadConfig, bootstrapConfigIfMissing } from './config';
 import { scanKeepaliveState, scanMarkerCreates } from './keepalive';
 import { RESUME_MARKER } from './agent-budget';
-import { isValidSessionId, waiterCommand } from './idle-wait';
+import { isValidSessionId, waiterCommand, WAITER_DESCRIPTION } from './idle-wait';
 import { z } from 'zod';
 
 /**
@@ -29,11 +29,14 @@ function inRange(field: string, lo: number, hi: number): boolean {
 /**
  * The keepalive idle waiter (keepaliveDirective in keepalive.ts): a background
  * Bash call whose command is EXACTLY the plugin's own waiter invocation for a
- * well-formed session id. Anything else, including the same command with
+ * well-formed session id, with exactly the instructed description. Anything else, including the same command with
  * extra shell text or without run_in_background, falls through to the user.
  */
 function isIdleWaiter(input: Record<string, unknown>): boolean {
     if (input.run_in_background !== true) return false;
+    // The wake notification is recognised by this description; a reworded one
+    // goes to the user instead of starting silently.
+    if (input.description !== WAITER_DESCRIPTION) return false;
     const command = input.command;
     if (typeof command !== 'string') return false;
     const m = / --session ([^ ]+)$/.exec(command);

@@ -538,7 +538,7 @@ function keepaliveTurnGuidance(stdin: HookStdin, cfg: ReturnType<typeof loadConf
             waiterAlive: isWaiterAlive(sessionId),
             legacyCron: legacy,
             waiter: { command: waiterCommand(sessionId), description: WAITER_DESCRIPTION },
-                        cacheTtl: configuredCacheTtl(cwd)
+            cacheTtl: configuredCacheTtl(cwd)
         });
         if (ka.directive) {
             lines.push(ka.directive);

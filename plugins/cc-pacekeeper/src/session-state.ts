@@ -110,6 +110,11 @@ function writeState(state: SessionState, now: number): void {
     }
 }
 
+/** Read every session's entry (main thread and `sid:agentId`) without mutating. */
+export function getAllSessionEntries(): SessionState {
+    return readState();
+}
+
 /** Read a session's entry without mutating. */
 export function getSessionEntry(sessionId: string): SessionEntry | undefined {
     return readState()[sessionId];
