@@ -56,9 +56,9 @@ function transcriptNoId(): string {
 }
 
 describe('pacekeeper-approve', () => {
-    test('allows a full-shape keepalive CronCreate', () => {
+    test('no longer auto-approves a recurring keepalive CronCreate (keepalive is the idle waiter now)', () => {
         const out = run({ tool_name: 'CronCreate', tool_input: { cron: '13,43 * * * *', recurring: true, prompt: KEEPALIVE_MARKER + ' do a tiny turn' } });
-        expect((out.hookSpecificOutput as Record<string, unknown>)?.permissionDecision).toBe('allow');
+        expect(out).toEqual({});
     });
 
     test('passes through non-marker CronCreate', () => {

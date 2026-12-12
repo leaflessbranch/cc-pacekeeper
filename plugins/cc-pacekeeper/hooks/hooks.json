@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/bin/pacekeeper-tick",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/pacekeeper-tick",
             "timeout": 10
           }
         ]
@@ -16,7 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/bin/pacekeeper-tick",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/pacekeeper-tick",
             "timeout": 5
           }
         ]
@@ -28,17 +28,17 @@
         "hooks": [
           {
             "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/bin/pacekeeper-tick",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/pacekeeper-tick",
             "timeout": 5
           }
         ]
       },
       {
-        "matcher": "CronCreate|CronDelete",
+        "matcher": "CronCreate|CronDelete|Bash",
         "hooks": [
           {
             "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/bin/pacekeeper-approve",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/pacekeeper-approve",
             "timeout": 5
           }
         ]
@@ -50,19 +50,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/bin/pacekeeper-refresh",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/pacekeeper-refresh",
             "timeout": 2
-          }
-        ]
-      }
-    ],
-    "PreCompact": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/bin/pacekeeper-precompact",
-            "timeout": 5
           }
         ]
       }
@@ -72,7 +61,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/bin/pacekeeper-tick",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/pacekeeper-tick",
             "timeout": 5
           }
         ]
@@ -83,7 +72,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/bin/pacekeeper-tick",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/pacekeeper-tick",
             "timeout": 5
           }
         ]
@@ -94,7 +83,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "${CLAUDE_PLUGIN_ROOT}/bin/pacekeeper-tick",
+            "command": "\"${CLAUDE_PLUGIN_ROOT}\"/bin/pacekeeper-tick",
             "timeout": 5
           }
         ]

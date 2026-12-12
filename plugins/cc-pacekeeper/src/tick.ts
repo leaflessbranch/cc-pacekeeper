@@ -1,9 +1,10 @@
 #!/usr/bin/env bun
 import { bootstrapConfigIfMissing, isProjectDenied, loadConfig, type Config } from './config';
-import { contextPercent, readContextTokens, readMostRecentModel, resolveUsableContextWindow } from './ctx-tokens';
-import { emitAdditionalContext, emitBlock, emitEmpty, readStdinJson } from './hook-io';
+import { contextPercent, readAutoCompactEnabled, readContextTokens, readMostRecentModel, resolveUsableContextWindow } from './ctx-tokens';
+import { emitAdditionalContext, emitEmpty, hookContextWindowSize, readStdinJson, type HookStdin } from './hook-io';
 import { recordCrash } from './crash-log';
-import { laneOf, listActive } from './checkpoint';
+import { lookupRoot } from './resolve-root';
+import { laneOf, listActive, newestSince } from './checkpoint';
 import {
     computeSnapshot,
     formatArbitrageNudge,
@@ -17,7 +18,10 @@ import {
     type MeterReading,
     type Snapshot
 } from './thresholds';
-import { keepaliveDirective, scanKeepaliveState, scanMarkerCreates, pingGate, pingSuppressedReason, KEEPALIVE_MARKER } from './keepalive';
+import { keepaliveDirective, keepaliveStateFromCrons, scanLegacyKeepaliveCron, scanMarkerCreates, pingGate, legacyCronDeleteText, KEEPALIVE_MARKER } from './keepalive';
+import { mainCacheTtl, readPromptCacheTtlSetting } from './cache-ttl';
+import { getClaudeConfigDir } from './vendor/claude-config-dir';
+import { isKeepaliveWakeNotification, isValidSessionId, isWaiterAlive, waiterCommand, WAITER_DESCRIPTION } from './idle-wait';
 import { levelGt, peekLevel, shouldInjectAndRecord, stateKey, type Level, type Meter } from './state';
 import { touchSession, updateSession, getSessionEntry, type SessionEntry } from './session-state';
 import { detectAfkReturn, formatTimeSegment } from './timeline';
@@ -35,6 +39,28 @@ import {
     hasHandoff,
     RESUME_MARKER
 } from './agent-budget';
+
+/**
+ * Checkpoints and handoffs are anchored by the CLI at the main repo root, so
+ * every lookup here resolves the hook's cwd the same way. The probe costs four
+ * `git rev-parse` calls (~50 ms), so it is memoized per cwd for the life of the
+ * hook process and paid only when a lookup actually happens.
+ *
+ * `isProjectDenied` deliberately stays on the RAW cwd: the denylist is about
+ * the directory the session runs in. The edge that buys is an OUT-OF-TREE
+ * worktree of a denied project (`git worktree add ../secret-wt`), which is not
+ * under the denied prefix and whose lookups then resolve to the denied main
+ * root; an in-tree worktree (this repo's `.claude/worktrees/`) stays denied.
+ */
+let memoFor: string | undefined;
+let cachedLookupRoot: string | undefined;
+function lookupRootFor(cwd: string): string {
+    if (memoFor !== cwd) {
+        memoFor = cwd;
+        cachedLookupRoot = lookupRoot(cwd);
+    }
+    return cachedLookupRoot!;
+}
 
 /** A prompt is a marker-triggered system prompt only if it STARTS with the
  * marker — text that merely QUOTES a marker (a pasted report, a subagent
@@ -84,54 +110,21 @@ async function main(): Promise<void> {
     }
 
     if (event === 'SubagentStop') {
-        emitAdditionalContext(event, buildSubagentStopContext(cfg, sessionId, agentId, cwd));
+        emitAdditionalContext(event, buildSubagentStopContext(cfg, sessionId, agentId, lookupRootFor(cwd)));
         return;
     }
 
-    // ── Keepalive pings are system events, not user activity. A ping arrives as
-    //    a UserPromptSubmit carrying the marker; if we let it fall through it
-    //    would overwrite lastEventAt (destroying the real idle-start time) and
-    //    surface a bogus "you were away" line. Short-circuit before any state
-    //    mutation so the ping is transparent to idle tracking. Main thread only
-    //    — subagents never see UserPromptSubmit (no user prompts at that depth). ──
-    if (isMainThread && event === 'UserPromptSubmit' && promptStartsWithMarker(stdin.prompt, KEEPALIVE_MARKER)) {
-        // The ping is where idle is actually measurable. Read (don't mutate) the
-        // session entry: gap = now - lastEventAt is the true idle time.
-        const entry = getSessionEntry(sessionId);
-        if (entry) {
-            const gapMs = Date.now() - entry.lastEventAt;
-            const gate = pingGate(gapMs, cfg);
-            if (gate === 'block') {
-                // User is active — suppress the ping hook-side. Zero context cost.
-                // The recurring job persists; nothing to reschedule or delete.
-                emitBlock(pingSuppressedReason(Date.now()));
-                return;
-            }
-            // Total idle accumulates across ping turns: each passthrough ping
-            // ends in a Stop that bumps lastEventAt, so gapMs alone tops out
-            // around interval_min. Anchor to the first idle moment instead.
-            const idleSince = entry.keepalive?.idleSince ?? entry.lastEventAt;
-            const idleMs = Date.now() - idleSince;
-            updateSession(sessionId, Date.now(), { keepalive: { ...entry.keepalive, idleSince } });
-            const maxIdleMs = cfg.keepalive.max_idle_hours * 3600_000;
-            if (idleMs > maxIdleMs) {
-                const hours = Math.floor(idleMs / 3600_000);
-                const idleLabel = hours >= 1 ? `${hours} hours` : `${Math.floor(idleMs / 60_000)} minutes`;
-                const state = stdin.transcript_path ? scanKeepaliveState(stdin.transcript_path) : { hasPending: false };
-                const jobRef = state.pendingTaskId
-                    ? `the keepalive cron job with id ${state.pendingTaskId}`
-                    : `the keepalive cron job whose prompt contains ${KEEPALIVE_MARKER} (use CronList to find it)`;
-                const guidance = `${KEEPALIVE_MARKER} User has been idle over ${idleLabel}. Delete ${jobRef} via CronDelete, then reply with a single word.`;
-                emitAdditionalContext(event, guidance);
-                return;
-            }
-            const mins = cfg.keepalive.interval_min;
-            const idleMin = Math.floor(idleMs / 60_000);
-            const guidance = `${KEEPALIVE_MARKER} User idle ${idleMin}m. Reply with a single word; the recurring keepalive job stays scheduled every ~${mins}m — do NOT create or delete any cron jobs.`;
-            emitAdditionalContext(event, guidance);
-            return;
-        }
-        emitEmpty();
+    // ── Keepalive turns are system events, not user activity. One arrives as
+    //    the idle waiter's task-completion notification (or, from a legacy
+    //    cron or the near-reset bridge's one-shot, as a prompt starting with
+    //    the marker). Letting it fall through would overwrite lastEventAt
+    //    (destroying the real idle-start time) and surface a bogus "you were
+    //    away" line. Short-circuit before any state mutation so the turn is
+    //    transparent to idle tracking. Main thread only — subagents never see
+    //    UserPromptSubmit (no user prompts at that depth). ──
+    if (isMainThread && event === 'UserPromptSubmit'
+        && (isKeepaliveWakeNotification(stdin.prompt) || promptStartsWithMarker(stdin.prompt, KEEPALIVE_MARKER))) {
+        emitAdditionalContext(event, keepaliveTurnGuidance(stdin, cfg, sessionId, cwd));
         return;
     }
 
@@ -146,11 +139,17 @@ async function main(): Promise<void> {
     //    present, then continue. Main thread only — SubagentStart has its own
     //    early-return branch above. ──
     let sessionStartBlock = '';
+    const isCompactStart = event === 'SessionStart' && stdin.source === 'compact';
     if (isMainThread && event === 'SessionStart') {
-        sessionStartBlock = buildSessionStartContext(cwd, cfg.checkpoint_dir_name);
+        // After a compaction the summary is all Claude has; hand it this
+        // session's checkpoint body instead of a pointer to run `resume`.
+        sessionStartBlock = isCompactStart
+            ? buildPostCompactContext(lookupRootFor(cwd), cfg.checkpoint_dir_name, sessionEntry.sessionStartedAt, sessionId, nowMs)
+            : buildSessionStartContext(lookupRootFor(cwd), cfg.checkpoint_dir_name);
         // One-time channel onboarding. SessionStart, not Stop: Stop fires every
-        // turn-end, so the question would repeat all session.
-        const onboarding = onboardingDirective(cfg);
+        // turn-end, so the question would repeat all session. Not on a compact
+        // start either — that is the same session, mid-work.
+        const onboarding = isCompactStart ? null : onboardingDirective(cfg);
         if (onboarding) {
             sessionStartBlock = sessionStartBlock ? `${sessionStartBlock}\n\n${onboarding}` : onboarding;
         }
@@ -160,7 +159,12 @@ async function main(): Promise<void> {
     //    calls are a once-per-model context-window fetch on cache-miss (below)
     //    and, on SessionStart, a usage refetch when the cache is detectably
     //    stale (further below). ──
-    const ctxTokens = stdin.transcript_path ? readContextTokens(stdin.transcript_path) : null;
+    const rawCtx = stdin.transcript_path ? readContextTokens(stdin.transcript_path) : null;
+    // Claude Code fires SessionStart(compact) before it flushes the
+    // compact_boundary line (observed ~200 ms early). Until the boundary is the
+    // newest entry, the transcript still describes the discarded conversation,
+    // so on a compact start anything but a boundary reading is unknown.
+    const ctxTokens = isCompactStart && !rawCtx?.fromCompactBoundary ? null : rawCtx;
     const model = stdin.model
         ?? ctxTokens?.model
         ?? (stdin.transcript_path ? readMostRecentModel(stdin.transcript_path) : null)
@@ -174,11 +178,21 @@ async function main(): Promise<void> {
     // `model`) would otherwise stay on the 200k fallback for the rest of the
     // session. The PostToolUse refresh also populates this cache in the
     // background, but this guarantees correctness on the very next tick.
-    if (model && readCachedMaxInputTokens(model) === null) {
+    // The harness-reported window (tool/Stop hooks), else the last one it
+    // reported for this session and model.
+    const reportedWindow = hookContextWindowSize(stdin);
+    const storedWindow = sessionEntry.harnessContextWindow;
+    const harnessWindow = reportedWindow
+        ?? (model && storedWindow?.model === model ? storedWindow.size : undefined);
+    if (model && reportedWindow !== undefined
+        && (storedWindow?.model !== model || storedWindow.size !== reportedWindow)) {
+        updateSession(key, nowMs, { harnessContextWindow: { model, size: reportedWindow } });
+    }
+    if (model && harnessWindow === undefined && readCachedMaxInputTokens(model) === null) {
         try { await fetchAndCacheMaxInputTokens(model); } catch { /* fall through to 200k */ }
     }
 
-    const usableWindow = resolveUsableContextWindow(model, cfg.context_window_size);
+    const usableWindow = resolveUsableContextWindow(model, cfg.context_window_size, harnessWindow);
     const ctxPct = ctxTokens ? contextPercent(ctxTokens.contextLength, usableWindow) : null;
 
     let usage: UsageData | null = readUsageCacheFile({ verifyTokenHash: event === 'SessionStart' });
@@ -226,8 +240,19 @@ async function main(): Promise<void> {
     {
         const ctxReading = snap.readings.find(r => r.meter === 'context');
         const armed = sessionEntry.ctxAutoSaveArmed ?? false;
+        if (isCompactStart && armed) {
+            // The compaction ran: whatever armed the directive is gone, and the
+            // reading that would normally disarm it is unknown on this tick.
+            // The auto-loop below must not re-arm on this tick either.
+            updateSession(key, nowMs, { ctxAutoSaveArmed: false });
+        }
         if (ctxReading && ctxReading.level === 'critical' && !armed) {
-            ctxAutoSaveDirective = formatCtxAutoSaveDirective(snap);
+            // readAutoCompactEnabled() is an fs read; only on the rare tick
+            // that actually fires the directive.
+            ctxAutoSaveDirective = formatCtxAutoSaveDirective(snap, {
+                mainThread: isMainThread,
+                autoCompact: readAutoCompactEnabled()
+            });
             updateSession(key, nowMs, { ctxAutoSaveArmed: true });
         } else if (ctxReading && ctxReading.level !== 'warn' && ctxReading.level !== 'critical' && armed) {
             updateSession(key, nowMs, { ctxAutoSaveArmed: false });
@@ -246,7 +271,9 @@ async function main(): Promise<void> {
         if (five && !five.stale && five.percent >= cfg.auto.five_hour_pct && resetKey
             && sessionEntry.lastAutoFireResetAt !== resetKey) {
             autoDirective = formatAutoLoopDirective(snap, cfg, five.resetsAt!);
-            updateSession(key, nowMs, { lastAutoFireResetAt: resetKey, ctxAutoSaveArmed: true });
+            // Arming belongs to the ctx climb, which a compact start has just
+            // ended; this directive's own save instruction stands either way.
+            updateSession(key, nowMs, { lastAutoFireResetAt: resetKey, ...(isCompactStart ? {} : { ctxAutoSaveArmed: true }) });
             ctxAutoSaveDirective = null; // combined into autoDirective already
         }
     }
@@ -267,7 +294,7 @@ async function main(): Promise<void> {
         // (meters + active lane + pending handoffs) instead of the normal
         // per-prompt heartbeat.
         if (isMainThread && promptStartsWithMarker(stdin.prompt, RESUME_MARKER)) {
-            injection = buildResumeOrientation(cwd, cfg, snap);
+            injection = buildResumeOrientation(lookupRootFor(cwd), cfg, snap);
         } else {
             // Always inject the combined time + meter line, plus any AFK-return note
             // and any debounced warn/critical directive. This is the per-prompt
@@ -391,8 +418,8 @@ async function main(): Promise<void> {
         // Walking away from an idle session with nothing to report is not worth
         // a message.
         if (escalated && isAway()) {
-            const pending = listActive(cwd, cfg.checkpoint_dir_name).length > 0
-                || listHandoffs(cwd, cfg.checkpoint_dir_name).length > 0;
+            const pending = listActive(lookupRootFor(cwd), cfg.checkpoint_dir_name).length > 0
+                || listHandoffs(lookupRootFor(cwd), cfg.checkpoint_dir_name).length > 0;
             if (pending) {
                 const away = awayDirective(cfg, snap.readings
                     // `stale` readings are last-known values from an ended
@@ -406,32 +433,36 @@ async function main(): Promise<void> {
             }
         }
 
-        // Stop fires at every turn-end. Ensure a keepalive job exists —
-        // idempotently, so it emits at most once per interval, not every turn.
-        // Main thread only: subagents have no idle concept of their own.
-        // Debounced hook-side too: if Claude ignores the directive (no CronCreate
-        // shows up in the transcript), keepaliveDirective alone would re-emit on
-        // every single Stop forever, so also gate on time since the last actual
-        // emission.
+        // Stop fires at every turn-end. Ensure an idle waiter runs (and a
+        // legacy keepalive cron is deleted) — idempotently, so it emits at most
+        // once per interval, not every turn. Main thread only: subagents have no
+        // idle concept of their own. Debounced hook-side too: if Claude ignores
+        // the directive (no waiter starts), keepaliveDirective alone would
+        // re-emit on every single Stop forever, so also gate on time since the
+        // last actual emission.
         // Don't re-arm a job that the give-up path just tore down: while
         // keepalive.idleSince shows idleness past max_idle_hours, the teardown
-        // turn's own Stop would otherwise immediately re-emit the schedule
-        // directive (hasPending is false right after the CronDelete), looping
-        // schedule → give-up → reschedule for as long as the user is away.
+        // turn's own Stop would otherwise immediately re-emit the start
+        // directive (no waiter is alive after the give-up turn), looping
+        // start → give-up → restart for as long as the user is away.
         // The next real prompt clears idleSince and re-enables keepalive.
         if (isMainThread) {
             const idleSince = sessionEntry.keepalive?.idleSince;
             const gaveUp = idleSince !== undefined
                 && nowMs - idleSince > cfg.keepalive.max_idle_hours * 3600_000;
-            if (stdin.transcript_path && !gaveUp) {
+            if (stdin.transcript_path && !gaveUp && isValidSessionId(sessionId)) {
                 const lastDirectiveAt = sessionEntry.lastKeepaliveDirectiveAt ?? 0;
                 const debounceDue = nowMs - lastDirectiveAt >= cfg.keepalive.interval_min * 60_000;
                 if (debounceDue) {
-                    const hasPendingWork = listActive(cwd, cfg.checkpoint_dir_name).length > 0
-                        || listHandoffs(cwd, cfg.checkpoint_dir_name).length > 0;
+                    const hasPendingWork = listActive(lookupRootFor(cwd), cfg.checkpoint_dir_name).length > 0
+                        || listHandoffs(lookupRootFor(cwd), cfg.checkpoint_dir_name).length > 0;
                     const ka = keepaliveDirective({
-                        cfg, snap, state: scanKeepaliveState(stdin.transcript_path),
-                        nowMs, hasPendingWork
+                        cfg, snap, hasPendingWork,
+                        waiterAlive: isWaiterAlive(sessionId),
+                        // Harness registry first (survives /clear + resume); transcript scan as fallback.
+                        legacyCron: keepaliveStateFromCrons(stdin.session_crons, KEEPALIVE_MARKER) ?? scanLegacyKeepaliveCron(stdin.transcript_path),
+                        waiter: { command: waiterCommand(sessionId), description: WAITER_DESCRIPTION },
+                        cacheTtl: configuredCacheTtl(cwd)
                     });
                     if (ka.directive) {
                         if (stopLines.length > 0) stopLines.push('');
@@ -451,6 +482,71 @@ async function main(): Promise<void> {
     } else {
         emitAdditionalContext(event || 'UnknownEvent', fullText);
     }
+}
+
+/** The main conversation's configured prompt-cache TTL (env + settings). */
+function configuredCacheTtl(cwd: string) {
+    const setting = readPromptCacheTtlSetting(getClaudeConfigDir(), process.env.CLAUDE_PROJECT_DIR ?? cwd);
+    return mainCacheTtl(process.env, setting).ttl;
+}
+
+/**
+ * Guidance for a keepalive turn (see the UserPromptSubmit short-circuit in
+ * main). Reads the session entry and stamps only keepalive.idleSince.
+ *
+ * - User active (the waiter cannot fire then, but a legacy cron or a duplicate
+ *   waiter's early exit can): one cheap word. Never a hook block — Claude Code
+ *   always shows a block, and the desktop app pushes it to every device.
+ * - Idle: restart the waiter in this same turn, so Stop needn't re-open it.
+ * - Idle past max_idle_hours: one word, no restart; the next real prompt
+ *   clears idleSince and Stop re-arms.
+ */
+function keepaliveTurnGuidance(stdin: HookStdin, cfg: ReturnType<typeof loadConfig>, sessionId: string, cwd: string): string {
+    const entry = getSessionEntry(sessionId);
+    if (!entry) return '';
+    const nowMs = Date.now();
+    const legacy = stdin.transcript_path ? scanLegacyKeepaliveCron(stdin.transcript_path) : { hasPending: false };
+    if (pingGate(nowMs - entry.lastEventAt, cfg) === 'block') {
+        const lines = [`${KEEPALIVE_MARKER} Keepalive turn while the user is active. Reply with a single word; start no waiter.`];
+        if (legacy.hasPending) lines.push(legacyCronDeleteText(legacy));
+        return lines.join('\n');
+    }
+    // Total idle accumulates across keepalive turns: each one ends in a Stop
+    // that bumps lastEventAt, so the gap alone tops out around interval_min.
+    // Anchor to the first idle moment instead.
+    const idleSince = entry.keepalive?.idleSince ?? entry.lastEventAt;
+    const idleMs = nowMs - idleSince;
+    updateSession(sessionId, nowMs, { keepalive: { ...entry.keepalive, idleSince } });
+
+    if (idleMs > cfg.keepalive.max_idle_hours * 3600_000) {
+        const hours = Math.floor(idleMs / 3600_000);
+        const idleLabel = hours >= 1 ? `${hours} hours` : `${Math.floor(idleMs / 60_000)} minutes`;
+        const lines = [`${KEEPALIVE_MARKER} User has been idle over ${idleLabel}. Do NOT restart the idle waiter.`];
+        if (legacy.hasPending) lines.push(legacyCronDeleteText(legacy));
+        lines.push('Then reply with a single word.');
+        return lines.join('\n');
+    }
+
+    const lines = [`${KEEPALIVE_MARKER} User idle ${Math.floor(idleMs / 60_000)}m — keepalive turn.`];
+    if (isValidSessionId(sessionId)) {
+        const root = lookupRootFor(cwd);
+        const hasPendingWork = listActive(root, cfg.checkpoint_dir_name).length > 0
+            || listHandoffs(root, cfg.checkpoint_dir_name).length > 0;
+        const ka = keepaliveDirective({
+            cfg, hasPendingWork,
+            snap: computeSnapshot({ contextPercent: null, usage: readUsageCacheFile() }, cfg),
+            waiterAlive: isWaiterAlive(sessionId),
+            legacyCron: legacy,
+            waiter: { command: waiterCommand(sessionId), description: WAITER_DESCRIPTION },
+                        cacheTtl: configuredCacheTtl(cwd)
+        });
+        if (ka.directive) {
+            lines.push(ka.directive);
+            updateSession(sessionId, nowMs, { lastKeepaliveDirectiveAt: nowMs });
+        }
+    }
+    lines.push(lines.length > 1 ? 'Then reply with a single word.' : 'Reply with a single word.');
+    return lines.join('\n');
 }
 
 /**
@@ -599,7 +695,7 @@ export function reminderMetersToFire(
         if (r.level !== 'warn' && r.level !== 'critical') return false;
         const resetKey = reminderResetKey(r);
         if (resetKey === undefined) return false;   // no window → not coverage-gated
-        return levelGt(r.level, coveredLevel(entry, r, resetKey, cwd, cfg));
+        return levelGt(r.level, coveredLevel(entry, r, resetKey, lookupRootFor(cwd), cfg));
     });
 }
 
@@ -741,15 +837,82 @@ export function buildSessionStartContext(cwd: string, checkpointDirName: string)
         lines.push('Run `pacekeeper-checkpoint resume <name>` (or `/cc-pacekeeper:checkpoint resume <name>`) to orient from a specific lane.');
     }
 
-    if (handoffs.length > 0) {
+    const handoffLines = formatHandoffLines(handoffs, checkpointDirName);
+    if (handoffLines.length > 0) {
         if (lines.length > 0) lines.push('');
-        lines.push(`📎 ${handoffs.length} paused subagent handoff(s) waiting in ${checkpointDirName}/handoffs/:`);
-        for (const h of handoffs) {
-            lines.push(`   ${h.frontmatter.agent_id} · ${h.frontmatter.agent_type ?? '?'} · ${h.frontmatter.trigger} · ${ageLabel(h.frontmatter.created_at)}`);
-        }
-        lines.push('');
-        lines.push('Re-dispatch the paused work, then archive each via `pacekeeper-checkpoint handoffs archive <agent_id>` once absorbed.');
+        lines.push(...handoffLines);
     }
+    return lines.join('\n');
+}
+
+/** The pending-handoff lines shared by the startup banner and the post-compaction block. */
+function formatHandoffLines(handoffs: ReturnType<typeof listHandoffs>, checkpointDirName: string): string[] {
+    if (handoffs.length === 0) return [];
+    const lines: string[] = [];
+    lines.push(`📎 ${handoffs.length} paused subagent handoff(s) waiting in ${checkpointDirName}/handoffs/:`);
+    for (const h of handoffs) {
+        lines.push(`   ${h.frontmatter.agent_id} · ${h.frontmatter.agent_type ?? '?'} · ${h.frontmatter.trigger} · ${ageLabel(h.frontmatter.created_at)}`);
+    }
+    lines.push('');
+    lines.push('Re-dispatch the paused work, then archive each via `pacekeeper-checkpoint handoffs archive <agent_id>` once absorbed.');
+    return lines;
+}
+
+/** additionalContext is capped at 10,000 chars by Claude Code (over that it
+ *  becomes a file path + 2,000-char preview). Leave headroom for the framing. */
+export const POST_COMPACT_BODY_CAP = 8000;
+
+function agoLabel(createdAt: string, nowMs: number): string {
+    const t = Date.parse(createdAt);
+    if (!Number.isFinite(t)) return '';
+    const mins = Math.max(0, Math.round((nowMs - t) / 60_000));
+    if (mins < 60) return `${mins}m ago`;
+    const h = Math.floor(mins / 60);
+    return `${h}h${mins % 60 > 0 ? `${(mins % 60).toString().padStart(2, '0')}m` : ''} ago`;
+}
+
+/**
+ * SessionStart(source: "compact") re-orientation. Compaction replaces the
+ * conversation with a lossy summary; the checkpoint Claude saved this session
+ * is the higher-fidelity record of goal, constraints and next step, so inject
+ * its body — active OR already archived. (Observed live: a checkpoint resumed
+ * in-session is archived, so the active-only banner found nothing and Claude
+ * carried on from the summary alone, drifting.) Handoffs still listed. Not a
+ * `resume` instruction: nothing needs consuming, this is orientation.
+ */
+export function buildPostCompactContext(
+    cwd: string,
+    checkpointDirName: string,
+    sessionStartedAt: number,
+    sessionId: string,
+    nowMs: number = Date.now()
+): string {
+    const ckpt = newestSince(cwd, checkpointDirName, sessionStartedAt, sessionId);
+    const handoffs = listHandoffs(cwd, checkpointDirName);
+    const handoffLines = formatHandoffLines(handoffs, checkpointDirName);
+    // Claude Code's 10K ceiling applies to the WHOLE additionalContext string,
+    // not to the body alone, so a long handoff list eats into the body budget.
+    const bodyCap = Math.max(1000, POST_COMPACT_BODY_CAP - handoffLines.join('\n').length);
+    const lines: string[] = [];
+    if (ckpt) {
+        const relPath = ckpt.path.startsWith(cwd) ? ckpt.path.slice(cwd.length + 1) : ckpt.path;
+        let body = ckpt.body;
+        if (body.length > bodyCap) {
+            body = `${body.slice(0, bodyCap)}\n\n[… truncated; full text in ${relPath}]`;
+        }
+        lines.push(
+            `🔁 Context was just compacted. The summary above is lossy; this is the checkpoint saved this session (lane ${laneOf(ckpt.frontmatter)}, ${agoLabel(ckpt.frontmatter.created_at, nowMs)}, ${relPath}):`,
+            '',
+            body,
+            '',
+            'Where the summary and this checkpoint disagree on the goal, constraints or rules, the checkpoint is the record; for steps taken after it was saved, the summary is. Continue from its "Next".'
+        );
+    } else {
+        lines.push(
+            '🔁 Context was just compacted and no checkpoint was saved this session, so the summary above is the only record of the goal. Before continuing, restate the goal, its constraints and the next step in three lines, then save a checkpoint via /cc-pacekeeper:checkpoint save at the next natural break.'
+        );
+    }
+    if (handoffLines.length > 0) lines.push('', ...handoffLines);
     return lines.join('\n');
 }
 
@@ -774,7 +937,7 @@ async function buildSubagentStartContext(
     const usage = readUsageCacheFile();
     const ctxTokens = stdin.transcript_path ? readContextTokens(stdin.transcript_path) : null;
     const model = stdin.model ?? ctxTokens?.model ?? (stdin.transcript_path ? readMostRecentModel(stdin.transcript_path) : null) ?? undefined;
-    const usableWindow = resolveUsableContextWindow(model, cfg.context_window_size);
+    const usableWindow = resolveUsableContextWindow(model, cfg.context_window_size, hookContextWindowSize(stdin));
     const ctxPct = ctxTokens ? contextPercent(ctxTokens.contextLength, usableWindow) : null;
     const snap = computeSnapshot({ contextPercent: ctxPct, usage }, cfg);
 
@@ -860,13 +1023,20 @@ function formatDispatchAdvisory(snap: Snapshot): string | null {
  * [G4] The combined ctx-critical auto-save directive (context alone, no 5h
  * involvement). Distinct from the auto-loop directive, which folds this in
  * when both fire on the same tick.
+ *
+ * The closing sentence depends on the session: only the main thread sees the
+ * post-compaction SessionStart, and with auto-compaction off there is no
+ * compaction to wait for — the session stops at the limit instead.
  */
-function formatCtxAutoSaveDirective(snap: Snapshot): string {
+function formatCtxAutoSaveDirective(snap: Snapshot, opts: { mainThread: boolean; autoCompact: boolean }): string {
     const status = formatStatusLine(snap);
+    const tail = opts.autoCompact
+        ? `, then continue on small steps until compaction runs.${opts.mainThread ? ' Do not start a new session for this: when Claude Code compacts, pacekeeper re-injects this checkpoint.' : ''}`
+        : ', then start a fresh session from that checkpoint before the context limit — auto-compaction is off in this session, so the limit ends the session instead of compacting.';
     return [
         status,
         '',
-        '🛑 Context window at critical — save now, do not ask: run /cc-pacekeeper:checkpoint save immediately, then continue on small steps until compaction runs.'
+        `🛑 Context window at critical — save now, do not ask: run /cc-pacekeeper:checkpoint save immediately${tail}`
     ].join('\n');
 }
 
@@ -905,10 +1075,20 @@ function formatAutoLoopDirective(snap: Snapshot, cfg: Config, blockResetsAt: str
  * archives the consumed checkpoint so it isn't re-surfaced) and re-dispatching
  * + archiving any paused handoffs.
  */
-function buildResumeOrientation(cwd: string, cfg: ReturnType<typeof loadConfig>, snap: Snapshot): string {
+export function buildResumeOrientation(cwd: string, cfg: ReturnType<typeof loadConfig>, snap: Snapshot): string {
     const status = formatStatusLine(snap);
     const active = listActive(cwd, cfg.checkpoint_dir_name);
     const handoffs = listHandoffs(cwd, cfg.checkpoint_dir_name);
+    // Claude Code (≥ 2.1.234) continues a session itself when a usage limit
+    // resets, so this wake can land after the work already resumed and the
+    // checkpoint was consumed. Nothing to orient from → don't ask for a resume.
+    if (active.length === 0 && handoffs.length === 0) {
+        return [
+            status,
+            '',
+            `${RESUME_MARKER} Auto-wake fired, but nothing is pending: no active checkpoint lane and no paused handoffs (the work was already resumed). Reply with a single word.`
+        ].join('\n');
+    }
     const lines = [
         status,
         '',

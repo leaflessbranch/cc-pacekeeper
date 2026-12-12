@@ -33,6 +33,10 @@ const SessionEntrySchema = z.object({
     // Last time the Stop branch actually emitted a keepalive schedule directive.
     // Debounces re-emission so an ignored directive doesn't re-fire every turn.
     lastKeepaliveDirectiveAt: z.number().optional(),
+    // The context window Claude Code last reported for this session (tool and
+    // Stop hooks only), tagged with its model so a model switch drops it.
+    // Lets UserPromptSubmit, which carries no window, use the real one.
+    harnessContextWindow: z.object({ model: z.string(), size: z.number() }).optional(),
     // Snapshot of the 5h block % at SubagentStart, stashed on the AGENT's own
     // (session:agentId) keyed entry so SubagentStop can compute the burn delta.
     blockPctAtStart: z.number().optional(),

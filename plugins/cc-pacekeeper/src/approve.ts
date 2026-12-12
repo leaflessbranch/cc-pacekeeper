@@ -1,7 +1,8 @@
 #!/usr/bin/env bun
 import { loadConfig, bootstrapConfigIfMissing } from './config';
-import { KEEPALIVE_MARKER, scanKeepaliveState, scanMarkerCreates } from './keepalive';
+import { scanKeepaliveState, scanMarkerCreates } from './keepalive';
 import { RESUME_MARKER } from './agent-budget';
+import { isValidSessionId, waiterCommand } from './idle-wait';
 import { z } from 'zod';
 
 /**
@@ -19,31 +20,25 @@ import { z } from 'zod';
 // smells like scope escalation smuggled into the prompt body.
 const MAX_PROMPT_LEN = 1000;
 
-// keepaliveDirective (keepalive.ts) instructs, verbatim:
-//   "schedule one via CronCreate (recurring: true) firing every ~N minutes —
-//    use fixed minute marks (e.g. \"13,43 * * * *\"), not a \"*/N\" minute step"
-// So the only auto-approvable keepalive cron is two fixed minutes, every hour,
-// every day/month/weekday: `M1,M2 * * * *` with M1,M2 in 0-59.
-const KEEPALIVE_CRON = /^(\d{1,2}),(\d{1,2}) \* \* \* \*$/;
-
 function inRange(field: string, lo: number, hi: number): boolean {
     if (!/^\d{1,2}$/.test(field)) return false;
     const n = Number(field);
     return n >= lo && n <= hi;
 }
 
-/** Keepalive shape: recurring true, two-fixed-minute cron, prompt starts with marker. */
-function isKeepaliveCreate(input: Record<string, unknown>): boolean {
-    const prompt = input.prompt;
-    if (typeof prompt !== 'string' || prompt.length > MAX_PROMPT_LEN) return false;
-    // Marker must anchor the prompt start (parity with the wake rule) — text before
-    // it smells like scope smuggled ahead of the plugin's own template.
-    if (!prompt.trimStart().startsWith(KEEPALIVE_MARKER)) return false;
-    if (input.recurring !== true) return false;
-    if (typeof input.cron !== 'string') return false;
-    const m = KEEPALIVE_CRON.exec(input.cron);
-    if (!m) return false;
-    return inRange(m[1]!, 0, 59) && inRange(m[2]!, 0, 59);
+/**
+ * The keepalive idle waiter (keepaliveDirective in keepalive.ts): a background
+ * Bash call whose command is EXACTLY the plugin's own waiter invocation for a
+ * well-formed session id. Anything else, including the same command with
+ * extra shell text or without run_in_background, falls through to the user.
+ */
+function isIdleWaiter(input: Record<string, unknown>): boolean {
+    if (input.run_in_background !== true) return false;
+    const command = input.command;
+    if (typeof command !== 'string') return false;
+    const m = / --session ([^ ]+)$/.exec(command);
+    if (!m || !isValidSessionId(m[1]!)) return false;
+    return command === waiterCommand(m[1]!);
 }
 
 /**
@@ -75,9 +70,10 @@ async function readRawStdin(): Promise<unknown> {
 }
 
 /**
- * PreToolUse hook for cron tools. Auto-approves ONLY the keepalive-scoped
- * CronCreate/CronDelete calls this plugin itself instructs, so the user isn't
- * prompted for its own background cache-warming. Everything else falls through
+ * PreToolUse hook for cron tools and Bash. Auto-approves ONLY the calls this
+ * plugin itself instructs (the keepalive idle waiter, the wake one-shot, and
+ * deleting the plugin's own cron jobs), so the user isn't prompted for its
+ * own background cache-warming. Everything else falls through
  * to normal permission handling (emit {}).
  */
 
@@ -117,12 +113,15 @@ async function main(): Promise<void> {
     const toolName = data.tool_name;
     const input = data.tool_input ?? {};
 
+    if (toolName === 'Bash') {
+        // Main thread only, same rule as the wake one-shot.
+        if (!data.agent_id && isIdleWaiter(input)) return allow('pacekeeper keepalive idle waiter');
+        return passthrough();
+    }
+
     if (toolName === 'CronCreate') {
-        // Keepalive recurring job: full-shape match required.
-        if (isKeepaliveCreate(input)) {
-            return allow('pacekeeper keepalive recurring job');
-        }
-        // [G7] Wake one-shot, but only on the main thread — a subagent marker
+        // Recurring keepalive crons are no longer instructed, so none is
+        // auto-approved. [G7] Wake one-shot, but only on the main thread — a subagent marker
         // CronCreate falls through even if its shape is otherwise valid.
         if (!data.agent_id && isWakeOneShot(input)) {
             return allow('pacekeeper auto-wake one-shot');

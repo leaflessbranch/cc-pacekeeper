@@ -5,3 +5,8 @@ dist/
 bun.lockb
 .claude-checkpoints/
 notes/
+.claude.local.md
+plugins/cc-pacekeeper/src/__tests__/.*-fixtures/
+plugins/codex-pacekeeper/src/__tests__/.*-fixtures/
+docs/superpowers/
+.superpowers/
