@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.10.1]
+
 ### Changed
 
 - **Keepalive no longer uses a cron job.** A recurring cron fires on the clock,
@@ -27,10 +29,26 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A keepalive prompt that still arrives while you are active (a legacy cron, a
   bridge one-shot) is answered with one word instead of blocked.
 
+- **ctx% uses the context window Claude Code reports.** Tool and Stop hooks
+  carry `context_window.context_window_size` on Claude Code 2.1.345+. It
+  reflects entitlement and provider, so a 1M-capable model running at 200K
+  (no 1M entitlement, Bedrock/Vertex) is no longer measured against ~967K. The
+  value is remembered per session and model for `UserPromptSubmit`, which
+  carries none, and saves the models-API lookup.
+- **Keepalive stays off on a 5-minute prompt cache.** The configured TTL is read
+  the way Claude Code resolves it (`FORCE_PROMPT_CACHING_5M`,
+  `CLAUDE_CODE_PROMPT_CACHE_TTL`, the `promptCacheTtl` setting,
+  `ENABLE_PROMPT_CACHING_1H`); with 5 minutes or `DISABLE_PROMPT_CACHING`, no
+  waiter starts, since a ping every 30 minutes cannot keep that cache warm.
+
 ### Added
 
 - `doctor` reports keepalive waiters: live, stale, and whether one runs for the
   current session.
+- `doctor` reports the prompt-cache TTL and its source, and explains how
+  Claude Code's idle compaction (on by default) and keepalive interact: pings
+  every ~30 minutes likely keep idle compaction, which needs about an hour idle,
+  from running.
 
 ### Removed
 
