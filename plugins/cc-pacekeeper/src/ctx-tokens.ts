@@ -240,18 +240,22 @@ export function autoCompactWindow(
  * `configOverride` equal to the historical default (200k) is treated as a
  * sentinel "no override" so existing configs don't silently cap modern models.
  */
-function resolveMaxTokens(model?: string, configOverride?: number): number {
-    const max = resolveRawMaxTokens(model, configOverride);
+function resolveMaxTokens(model?: string, configOverride?: number, harnessWindow?: number): number {
+    const max = resolveRawMaxTokens(model, configOverride, harnessWindow);
     // Docs, model-config: with CLAUDE_CODE_DISABLE_1M_CONTEXT=1, models with a
     // native 1M window are held at the 200K boundary and compact there.
     if (process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT === '1') return Math.min(max, 200_000);
     return max;
 }
 
-function resolveRawMaxTokens(model?: string, configOverride?: number): number {
+function resolveRawMaxTokens(model?: string, configOverride?: number, harnessWindow?: number): number {
     if (configOverride !== undefined && configOverride !== DEFAULT_CONTEXT_WINDOW_SIZE) {
         return getContextConfig(undefined, configOverride).maxTokens;
     }
+    // The window Claude Code reports for this session (tool/Stop hooks,
+    // 2.1.345+) already reflects entitlement and provider, which neither the
+    // model table nor the models API can see.
+    if (harnessWindow !== undefined && harnessWindow > 0) return harnessWindow;
     if (model) {
         const cached = readCachedMaxInputTokens(model);
         if (cached !== null) return cached;
@@ -263,8 +267,8 @@ function resolveRawMaxTokens(model?: string, configOverride?: number): number {
  * Resolve the ctx% denominator: the auto-compact point for this model's
  * window (see autoCompactWindow). Name kept for the existing call sites.
  */
-export function resolveUsableContextWindow(model?: string, configOverride?: number): number {
-    return autoCompactWindow(resolveMaxTokens(model, configOverride)).tokens;
+export function resolveUsableContextWindow(model?: string, configOverride?: number, harnessWindow?: number): number {
+    return autoCompactWindow(resolveMaxTokens(model, configOverride, harnessWindow)).tokens;
 }
 
 export function contextPercent(contextLength: number, usableTokens: number): number {

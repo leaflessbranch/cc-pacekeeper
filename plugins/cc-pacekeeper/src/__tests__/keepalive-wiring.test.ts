@@ -6,6 +6,13 @@ import * as path from 'path';
 
 const TICK = path.join(import.meta.dir, '..', 'tick.ts');
 
+// The developer's own cache-TTL settings would switch keepalive off.
+function isolatedEnv(home: string): Record<string, string | undefined> {
+    const env: Record<string, string | undefined> = { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: path.join(home, '.claude') };
+    for (const k of ['DISABLE_PROMPT_CACHING', 'FORCE_PROMPT_CACHING_5M', 'CLAUDE_CODE_PROMPT_CACHE_TTL', 'ENABLE_PROMPT_CACHING_1H', 'CLAUDE_PROJECT_DIR']) delete env[k];
+    return env;
+}
+
 /**
  * Regression guard for the bug where the Stop hook never scheduled the AFK
  * cache keepalive. The keepalive schedule directive only makes sense when the
@@ -39,7 +46,7 @@ function runStopTick(home: string, extra: Record<string, unknown> = {}): string 
             transcript_path: path.join(home, 't.jsonl'),
             ...extra
         }),
-        env: { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: path.join(home, '.claude') },
+        env: isolatedEnv(home),
         encoding: 'utf8'
     });
     return res.stdout ?? '';
@@ -71,9 +78,38 @@ describe('Stop hook keepalive wiring', () => {
         fs.rmSync(home, { recursive: true, force: true });
 
         expect(out).toContain('[pacekeeper-keepalive]');
-        expect(out).toContain('CronCreate');
-        expect(out).toContain('recurring: true');
+        expect(out).toContain('run_in_background: true');
+        expect(out).toMatch(/bin\/pacekeeper-idle-wait\\?" --session ka-wiring/);
+        expect(out).not.toContain('CronCreate');
         expect(out).toContain('idle');
+    });
+
+    test('a live waiter registered for the session suppresses the directive', () => {
+        const home = fs.mkdtempSync(path.join(os.tmpdir(), 'pace-ka-'));
+        fs.mkdirSync(path.join(home, '.cache', 'cc-pacekeeper', 'waiters'), { recursive: true });
+        fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
+        fs.writeFileSync(
+            path.join(home, '.cache', 'cc-pacekeeper', 'usage.json'),
+            JSON.stringify({
+                sessionUsage: 45,
+                sessionResetAt: new Date(Date.now() + 3 * 3600_000).toISOString(),
+                weeklyUsage: 40,
+                fetchedAt: Date.now()
+            })
+        );
+        fs.writeFileSync(
+            path.join(home, 't.jsonl'),
+            JSON.stringify({ type: 'assistant', message: { model: 'claude-opus-4-8', role: 'assistant', content: [{ type: 'text', text: 'hi' }] } }) + '\n'
+        );
+        writePendingCheckpoint(path.join(home, 'proj'));
+        // This test process stands in for the running waiter.
+        fs.writeFileSync(path.join(home, '.cache', 'cc-pacekeeper', 'waiters', 'ka-wiring.json'),
+            JSON.stringify({ pid: process.pid, startedAt: Date.now() }));
+
+        const out = runStopTick(home);
+        fs.rmSync(home, { recursive: true, force: true });
+
+        expect(out).not.toContain('[pacekeeper-keepalive]');
     });
 
     test('a second Stop within interval_min emits nothing, even with no marker CronCreate in transcript', () => {
@@ -172,7 +208,7 @@ describe('Stop hook keepalive wiring', () => {
         expect(out).not.toContain('[pacekeeper-keepalive]');
     });
 
-    test('session_crons with a keepalive job suppresses the schedule directive even with a bare transcript', () => {
+    test('a legacy keepalive cron in session_crons is deleted by id, and the waiter started', () => {
         const home = fs.mkdtempSync(path.join(os.tmpdir(), 'pace-ka-'));
         fs.mkdirSync(path.join(home, '.cache', 'cc-pacekeeper'), { recursive: true });
         fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
@@ -196,10 +232,12 @@ describe('Stop hook keepalive wiring', () => {
         });
         fs.rmSync(home, { recursive: true, force: true });
 
-        expect(out).not.toContain('ensure a RECURRING keepalive job exists');
+        expect(out).toContain('CronDelete');
+        expect(out).toContain('cron-2');
+        expect(out).toContain('run_in_background: true');
     });
 
-    test('an empty session_crons array means nothing is scheduled: the directive is emitted', () => {
+    test('an empty session_crons array means no legacy cron: only the waiter directive', () => {
         const home = fs.mkdtempSync(path.join(os.tmpdir(), 'pace-ka-'));
         fs.mkdirSync(path.join(home, '.cache', 'cc-pacekeeper'), { recursive: true });
         fs.mkdirSync(path.join(home, '.claude'), { recursive: true });
@@ -221,6 +259,7 @@ describe('Stop hook keepalive wiring', () => {
         const out = runStopTick(home, { session_crons: [] });
         fs.rmSync(home, { recursive: true, force: true });
 
-        expect(out).toContain('ensure a RECURRING keepalive job exists');
+        expect(out).toContain('run_in_background: true');
+        expect(out).not.toContain('CronDelete');
     });
 });

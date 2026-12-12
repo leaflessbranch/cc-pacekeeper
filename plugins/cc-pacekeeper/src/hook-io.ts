@@ -31,10 +31,23 @@ const HookStdinSchema = z.object({
     // untyped here on purpose: a stricter schema would fail the WHOLE stdin
     // parse on one odd entry and silently no-op the tick. keepalive.ts
     // validates entries one by one.
-    session_crons: z.array(z.unknown()).optional()
+    session_crons: z.array(z.unknown()).optional(),
+    // Tool and Stop hooks (Claude Code 2.1.345+, observed on 2.1.346):
+    // { context_window_size: number } — the window this session actually runs
+    // at. Untyped here for the same reason as session_crons; read it through
+    // hookContextWindowSize.
+    context_window: z.unknown().optional()
 });
 
 export type HookStdin = z.infer<typeof HookStdinSchema>;
+
+const ContextWindowSchema = z.object({ context_window_size: z.number().int().positive() });
+
+/** The harness-reported context window, or undefined when absent/malformed. */
+export function hookContextWindowSize(stdin: HookStdin): number | undefined {
+    const parsed = ContextWindowSchema.safeParse(stdin.context_window);
+    return parsed.success ? parsed.data.context_window_size : undefined;
+}
 
 /** Pure parser for the hook's stdin JSON. Anything unparseable is `{}`. */
 export function parseHookStdin(raw: string): HookStdin {
@@ -70,11 +83,4 @@ export function emitAdditionalContext(eventName: string, text: string): void {
 
 export function emitEmpty(): void {
     process.stdout.write('{}');
-}
-
-export function emitBlock(reason: string): void {
-    process.stdout.write(JSON.stringify({
-        decision: 'block',
-        reason
-    }));
 }

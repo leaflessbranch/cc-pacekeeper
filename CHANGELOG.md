@@ -6,6 +6,62 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.10.1]
+
+### Changed
+
+- **Keepalive no longer uses a cron job.** A recurring cron fires on the clock,
+  so it also fired while you were working, and the only way to drop those pings
+  was a `UserPromptSubmit` block. Claude Code always shows a block, and the
+  desktop app pushes "A hook blocked your prompt" to every device, about twice
+  an hour per session. Keepalive is now an idle-gated background waiter
+  (`bin/pacekeeper-idle-wait`): Claude starts it as a background Bash task, it
+  exits only after `keepalive.interval_min` minutes with no activity, and its
+  completion notification wakes the session for one keepalive turn, which
+  restarts it. It cannot fire while you work, so nothing is blocked, and there
+  is no cron start-time jitter. Background Bash works in both the CLI and the
+  desktop app (plugin monitors do not start in the app).
+- `pacekeeper-approve` now also runs on `Bash` and auto-approves only the exact
+  waiter command (background, plugin path, well-formed session id, the exact
+  instructed description). Recurring
+  keepalive `CronCreate` calls are no longer auto-approved.
+- A legacy recurring keepalive cron is deleted on the next turn end. One-shot
+  marker crons (the near-reset bridge's safety net) are left alone.
+- The wake is recognised by the waiter's description or, if Claude reworded
+  it, by the waiter's own output. Otherwise a reworded description would turn
+  every wake into user activity, and keepalive would never give up while you
+  are away.
+- The waiter counts subagent activity, so a long foreground subagent run does
+  not read as idle. Its lifetime cap applies only before the session's first
+  hook event, so a long stretch of work never ends it with a wake.
+- A keepalive prompt that still arrives while you are active (a legacy cron, a
+  bridge one-shot) is answered with one word instead of blocked.
+
+- **ctx% uses the context window Claude Code reports.** Tool and Stop hooks
+  carry `context_window.context_window_size` on Claude Code 2.1.345+. It
+  reflects entitlement and provider, so a 1M-capable model running at 200K
+  (no 1M entitlement, Bedrock/Vertex) is no longer measured against ~967K. The
+  value is remembered per session and model for `UserPromptSubmit`, which
+  carries none, and saves the models-API lookup.
+- **Keepalive stays off on a 5-minute prompt cache.** The configured TTL is read
+  the way Claude Code resolves it (`FORCE_PROMPT_CACHING_5M`,
+  `CLAUDE_CODE_PROMPT_CACHE_TTL`, the `promptCacheTtl` setting,
+  `ENABLE_PROMPT_CACHING_1H`); with 5 minutes or `DISABLE_PROMPT_CACHING`, no
+  waiter starts, since a ping every 30 minutes cannot keep that cache warm.
+
+### Added
+
+- `doctor` reports keepalive waiters: live, stale, and whether one runs for the
+  current session.
+- `doctor` reports the prompt-cache TTL and its source, and explains how
+  Claude Code's idle compaction (on by default) and keepalive interact: pings
+  every ~30 minutes likely keep idle compaction, which needs about an hour idle,
+  from running.
+
+### Removed
+
+- The rotating "ping suppressed" block reasons and `emitBlock`.
+
 ## [0.10.0]
 
 The Claude plugin is unchanged in this release.

@@ -4,6 +4,8 @@ import { configDir, configFile, configValidationIssues, loadConfig } from './con
 import { crashLogFile, readCrashLog } from './crash-log';
 import { autoCompactWindow, readContextTokens, readMostRecentModel } from './ctx-tokens';
 import { MODEL_INFO_CACHE_FILE, resolveModelInfoAuth } from './model-info';
+import { idleCompactionEnabled, keepaliveUseless, mainCacheTtl, readPromptCacheTtlSetting } from './cache-ttl';
+import { listWaiters } from './idle-wait';
 import { fuse, probeAll } from './presence';
 import { transcriptPathForSession } from './resolve-root';
 import { stateDir } from './state';
@@ -94,7 +96,7 @@ export async function runDoctor(opts: { network?: boolean; transcript?: string }
     // compaction point, so an override here moves where "100%" sits.
     {
         const probe = autoCompactWindow(1_000_000);
-        const cannotDetect = ' If this model actually runs at 200K (Bedrock/Vertex, or no 1M entitlement) set context_window_size in the plugin config or CLAUDE_CODE_DISABLE_1M_CONTEXT=1 — pacekeeper cannot detect that itself.';
+        const cannotDetect = ' On Claude Code 2.1.345+ the hooks report the real window (no 1M entitlement, Bedrock/Vertex at 200K) and pacekeeper uses it; on older versions set context_window_size in the plugin config or CLAUDE_CODE_DISABLE_1M_CONTEXT=1 if a 1M-capable model actually runs at 200K.';
         checks.push(probe.source === 'model-default'
             ? { name: 'auto-compact window', severity: 'ok', detail: `no override — 1M-window models compact at ~967K tokens, others at their full window; ctx% is relative to that.${cannotDetect}` }
             : { name: 'auto-compact window', severity: 'ok', detail: `${probe.tokens} tokens from ${probe.source === 'env' ? 'CLAUDE_CODE_AUTO_COMPACT_WINDOW' : 'settings.json autoCompactWindow'}, capped at the model's own window — ctx% is relative to the smaller of the two. Only the user-scope settings.json is read; a project or managed autoCompactWindow is not.${cannotDetect}` });
@@ -135,6 +137,52 @@ export async function runDoctor(opts: { network?: boolean; transcript?: string }
         });
     } else {
         checks.push({ name: 'presence probes', severity: 'ok', detail: 'disabled in config' });
+    }
+
+    // 7c. Keepalive idle waiters (src/idle-wait.ts). A stale entry is a waiter
+    // that died without cleaning up (e.g. SIGKILL): harmless, since liveness is
+    // checked by pid, but listed so a "keepalive never fires" report has a lead.
+    if (!cfg.keepalive.enabled) {
+        checks.push({ name: 'keepalive waiter', severity: 'ok', detail: 'keepalive disabled in config' });
+    } else {
+        const waiters = listWaiters();
+        const live = waiters.filter(w => w.alive);
+        const sid = process.env.CLAUDE_CODE_SESSION_ID;
+        const mine = sid ? (live.some(w => w.sessionId === sid) ? 'running for this session' : 'not running for this session') : null;
+        checks.push({
+            name: 'keepalive waiter', severity: 'ok',
+            detail: [
+                `${live.length} live, ${waiters.length - live.length} stale registry entr${waiters.length - live.length === 1 ? 'y' : 'ies'}`,
+                mine,
+                `fires after ${cfg.keepalive.interval_min}m idle${cfg.keepalive.require_pending ? ', only while a checkpoint lane or handoff is pending' : ''}`
+            ].filter(Boolean).join('; ')
+        });
+    }
+
+    // 7d. Prompt-cache TTL and idle compaction: both decide whether keepalive
+    // pays. Settings are read from the current directory's project scope.
+    {
+        const projectDir = process.env.CLAUDE_PROJECT_DIR ?? process.cwd();
+        const { ttl, source } = mainCacheTtl(process.env, readPromptCacheTtlSetting(getClaudeConfigDir(), projectDir));
+        const ttlText = ttl === 'default'
+            ? '1 hour within plan usage, 5 minutes on usage credits or an API key (plan default)'
+            : ttl === 'off' ? `prompt caching off (${source})` : `${ttl} (${source})`;
+        checks.push({
+            name: 'prompt cache TTL', severity: 'ok',
+            detail: keepaliveUseless(ttl) && cfg.keepalive.enabled
+                ? `${ttlText} — keepalive stays off: a ping every ${cfg.keepalive.interval_min}m cannot keep this cache warm`
+                : ttlText
+        });
+
+        const idle = idleCompactionEnabled(process.env, getClaudeConfigDir(), projectDir);
+        checks.push({
+            name: 'idle compaction', severity: 'ok',
+            detail: !idle
+                ? 'off'
+                : cfg.keepalive.enabled
+                    ? `on (Claude Code default): it compacts a 200K+ conversation after ~1 hour idle on the 1-hour cache. Keepalive wakes the session every ~${cfg.keepalive.interval_min}m while work is pending, which likely keeps idle compaction from running (inferred from the docs, not tested). Keepalive keeps full context warm; idle compaction makes the next message cheap but summarises. Turn one off (keepalive.enabled, or idleCompaction in settings) to pick the other.`
+                    : 'on (Claude Code default); keepalive is off, so idle compaction handles long idle sessions'
+        });
     }
 
     // 8. Hook crashes (recorded by entrypoint catch handlers — see crash-log.ts).

@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# cc-pacekeeper keepalive waiter: started by Claude as a background Bash task.
+# Exits once the session has been idle for keepalive.interval_min, which wakes
+# the session for one cache-warming turn. See src/idle-wait.ts.
+set -euo pipefail
+if ! command -v bun >/dev/null 2>&1; then
+  echo "[pacekeeper-keepalive] Bun not found on PATH — waiter inert." >&2
+  exit 0
+fi
+DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &> /dev/null && pwd)"
+exec bun run --silent "$DIR/../src/idle-wait.ts" "$@"
