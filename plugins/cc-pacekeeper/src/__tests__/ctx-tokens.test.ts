@@ -226,6 +226,18 @@ describe('resolveUsableContextWindow', () => {
         }
     });
 
+    // Claude Code 2.1.345+ reports the session's real window to tool/Stop
+    // hooks (context_window.context_window_size). It knows what pacekeeper
+    // cannot: no 1M entitlement, Bedrock/Vertex at 200K.
+    test('a harness-reported window beats the model hint', () => {
+        expect(resolveUsableContextWindow('claude-opus [1M]', 200_000, 200_000)).toBe(200_000);
+        expect(resolveUsableContextWindow('claude-sonnet-x', 200_000, 1_000_000)).toBe(ONE_M_AUTOCOMPACT_TOKENS);
+    });
+
+    test('an explicit config override still beats the harness-reported window', () => {
+        expect(resolveUsableContextWindow('claude-opus [1M]', 300_000, 1_000_000)).toBe(300_000);
+    });
+
     test('CLAUDE_CODE_AUTO_COMPACT_WINDOW in the environment wins', () => {
         const prev = process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
         process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = '500000';

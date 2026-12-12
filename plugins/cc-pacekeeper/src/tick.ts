@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 import { bootstrapConfigIfMissing, isProjectDenied, loadConfig, type Config } from './config';
 import { contextPercent, readAutoCompactEnabled, readContextTokens, readMostRecentModel, resolveUsableContextWindow } from './ctx-tokens';
-import { emitAdditionalContext, emitEmpty, readStdinJson, type HookStdin } from './hook-io';
+import { emitAdditionalContext, emitEmpty, hookContextWindowSize, readStdinJson, type HookStdin } from './hook-io';
 import { recordCrash } from './crash-log';
 import { lookupRoot } from './resolve-root';
 import { laneOf, listActive, newestSince } from './checkpoint';
@@ -176,11 +176,21 @@ async function main(): Promise<void> {
     // `model`) would otherwise stay on the 200k fallback for the rest of the
     // session. The PostToolUse refresh also populates this cache in the
     // background, but this guarantees correctness on the very next tick.
-    if (model && readCachedMaxInputTokens(model) === null) {
+    // The harness-reported window (tool/Stop hooks), else the last one it
+    // reported for this session and model.
+    const reportedWindow = hookContextWindowSize(stdin);
+    const storedWindow = sessionEntry.harnessContextWindow;
+    const harnessWindow = reportedWindow
+        ?? (model && storedWindow?.model === model ? storedWindow.size : undefined);
+    if (model && reportedWindow !== undefined
+        && (storedWindow?.model !== model || storedWindow.size !== reportedWindow)) {
+        updateSession(key, nowMs, { harnessContextWindow: { model, size: reportedWindow } });
+    }
+    if (model && harnessWindow === undefined && readCachedMaxInputTokens(model) === null) {
         try { await fetchAndCacheMaxInputTokens(model); } catch { /* fall through to 200k */ }
     }
 
-    const usableWindow = resolveUsableContextWindow(model, cfg.context_window_size);
+    const usableWindow = resolveUsableContextWindow(model, cfg.context_window_size, harnessWindow);
     const ctxPct = ctxTokens ? contextPercent(ctxTokens.contextLength, usableWindow) : null;
 
     let usage: UsageData | null = readUsageCacheFile({ verifyTokenHash: event === 'SessionStart' });
@@ -917,7 +927,7 @@ async function buildSubagentStartContext(
     const usage = readUsageCacheFile();
     const ctxTokens = stdin.transcript_path ? readContextTokens(stdin.transcript_path) : null;
     const model = stdin.model ?? ctxTokens?.model ?? (stdin.transcript_path ? readMostRecentModel(stdin.transcript_path) : null) ?? undefined;
-    const usableWindow = resolveUsableContextWindow(model, cfg.context_window_size);
+    const usableWindow = resolveUsableContextWindow(model, cfg.context_window_size, hookContextWindowSize(stdin));
     const ctxPct = ctxTokens ? contextPercent(ctxTokens.contextLength, usableWindow) : null;
     const snap = computeSnapshot({ contextPercent: ctxPct, usage }, cfg);
 
