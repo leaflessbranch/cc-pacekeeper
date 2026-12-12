@@ -6,6 +6,13 @@ import * as path from 'path';
 
 const TICK = path.join(import.meta.dir, '..', 'tick.ts');
 
+// The developer's own cache-TTL settings would switch keepalive off.
+function isolatedEnv(home: string): Record<string, string | undefined> {
+    const env: Record<string, string | undefined> = { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: path.join(home, '.claude') };
+    for (const k of ['DISABLE_PROMPT_CACHING', 'FORCE_PROMPT_CACHING_5M', 'CLAUDE_CODE_PROMPT_CACHE_TTL', 'ENABLE_PROMPT_CACHING_1H', 'CLAUDE_PROJECT_DIR']) delete env[k];
+    return env;
+}
+
 /**
  * Regression guard for the bug where the Stop hook never scheduled the AFK
  * cache keepalive. The keepalive schedule directive only makes sense when the
@@ -39,7 +46,7 @@ function runStopTick(home: string, extra: Record<string, unknown> = {}): string 
             transcript_path: path.join(home, 't.jsonl'),
             ...extra
         }),
-        env: { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: path.join(home, '.claude') },
+        env: isolatedEnv(home),
         encoding: 'utf8'
     });
     return res.stdout ?? '';

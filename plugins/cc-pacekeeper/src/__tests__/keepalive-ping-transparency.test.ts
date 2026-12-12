@@ -7,6 +7,13 @@ import { WAITER_DESCRIPTION } from '../idle-wait';
 
 const TICK = path.join(import.meta.dir, '..', 'tick.ts');
 
+// The developer's own cache-TTL settings would switch keepalive off.
+function isolatedEnv(home: string): Record<string, string | undefined> {
+    const env: Record<string, string | undefined> = { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: path.join(home, '.claude') };
+    for (const k of ['DISABLE_PROMPT_CACHING', 'FORCE_PROMPT_CACHING_5M', 'CLAUDE_CODE_PROMPT_CACHE_TTL', 'ENABLE_PROMPT_CACHING_1H', 'CLAUDE_PROJECT_DIR']) delete env[k];
+    return env;
+}
+
 /**
  * A keepalive turn arrives as a UserPromptSubmit: the idle waiter's completion
  * notification, or a prompt starting with the marker (legacy cron, bridge
@@ -20,7 +27,7 @@ const MARKER = '[pacekeeper-keepalive]';
 function runTick(home: string, payload: Record<string, unknown>): string {
     const res = spawnSync('bun', ['run', TICK], {
         input: JSON.stringify(payload),
-        env: { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: path.join(home, '.claude') },
+        env: isolatedEnv(home),
         encoding: 'utf8'
     });
     return res.stdout ?? '';

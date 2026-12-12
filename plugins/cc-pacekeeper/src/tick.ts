@@ -19,6 +19,8 @@ import {
     type Snapshot
 } from './thresholds';
 import { keepaliveDirective, keepaliveStateFromCrons, scanLegacyKeepaliveCron, scanMarkerCreates, pingGate, legacyCronDeleteText, KEEPALIVE_MARKER } from './keepalive';
+import { mainCacheTtl, readPromptCacheTtlSetting } from './cache-ttl';
+import { getClaudeConfigDir } from './vendor/claude-config-dir';
 import { isKeepaliveWakeNotification, isValidSessionId, isWaiterAlive, waiterCommand, WAITER_DESCRIPTION } from './idle-wait';
 import { levelGt, peekLevel, shouldInjectAndRecord, stateKey, type Level, type Meter } from './state';
 import { touchSession, updateSession, getSessionEntry, type SessionEntry } from './session-state';
@@ -459,7 +461,8 @@ async function main(): Promise<void> {
                         waiterAlive: isWaiterAlive(sessionId),
                         // Harness registry first (survives /clear + resume); transcript scan as fallback.
                         legacyCron: keepaliveStateFromCrons(stdin.session_crons, KEEPALIVE_MARKER) ?? scanLegacyKeepaliveCron(stdin.transcript_path),
-                        waiter: { command: waiterCommand(sessionId), description: WAITER_DESCRIPTION }
+                        waiter: { command: waiterCommand(sessionId), description: WAITER_DESCRIPTION },
+                        cacheTtl: configuredCacheTtl(cwd)
                     });
                     if (ka.directive) {
                         if (stopLines.length > 0) stopLines.push('');
@@ -479,6 +482,12 @@ async function main(): Promise<void> {
     } else {
         emitAdditionalContext(event || 'UnknownEvent', fullText);
     }
+}
+
+/** The main conversation's configured prompt-cache TTL (env + settings). */
+function configuredCacheTtl(cwd: string) {
+    const setting = readPromptCacheTtlSetting(getClaudeConfigDir(), process.env.CLAUDE_PROJECT_DIR ?? cwd);
+    return mainCacheTtl(process.env, setting).ttl;
 }
 
 /**
@@ -528,7 +537,8 @@ function keepaliveTurnGuidance(stdin: HookStdin, cfg: ReturnType<typeof loadConf
             snap: computeSnapshot({ contextPercent: null, usage: readUsageCacheFile() }, cfg),
             waiterAlive: isWaiterAlive(sessionId),
             legacyCron: legacy,
-            waiter: { command: waiterCommand(sessionId), description: WAITER_DESCRIPTION }
+            waiter: { command: waiterCommand(sessionId), description: WAITER_DESCRIPTION },
+                        cacheTtl: configuredCacheTtl(cwd)
         });
         if (ka.directive) {
             lines.push(ka.directive);

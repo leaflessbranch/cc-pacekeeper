@@ -4,6 +4,7 @@ import { configDir, configFile, configValidationIssues, loadConfig } from './con
 import { crashLogFile, readCrashLog } from './crash-log';
 import { autoCompactWindow, readContextTokens, readMostRecentModel } from './ctx-tokens';
 import { MODEL_INFO_CACHE_FILE, resolveModelInfoAuth } from './model-info';
+import { idleCompactionEnabled, keepaliveUseless, mainCacheTtl, readPromptCacheTtlSetting } from './cache-ttl';
 import { listWaiters } from './idle-wait';
 import { fuse, probeAll } from './presence';
 import { transcriptPathForSession } from './resolve-root';
@@ -155,6 +156,32 @@ export async function runDoctor(opts: { network?: boolean; transcript?: string }
                 mine,
                 `fires after ${cfg.keepalive.interval_min}m idle${cfg.keepalive.require_pending ? ', only while a checkpoint lane or handoff is pending' : ''}`
             ].filter(Boolean).join('; ')
+        });
+    }
+
+    // 7d. Prompt-cache TTL and idle compaction: both decide whether keepalive
+    // pays. Settings are read from the current directory's project scope.
+    {
+        const projectDir = process.env.CLAUDE_PROJECT_DIR ?? process.cwd();
+        const { ttl, source } = mainCacheTtl(process.env, readPromptCacheTtlSetting(getClaudeConfigDir(), projectDir));
+        const ttlText = ttl === 'default'
+            ? '1 hour within plan usage, 5 minutes on usage credits or an API key (plan default)'
+            : ttl === 'off' ? `prompt caching off (${source})` : `${ttl} (${source})`;
+        checks.push({
+            name: 'prompt cache TTL', severity: 'ok',
+            detail: keepaliveUseless(ttl) && cfg.keepalive.enabled
+                ? `${ttlText} — keepalive stays off: a ping every ${cfg.keepalive.interval_min}m cannot keep this cache warm`
+                : ttlText
+        });
+
+        const idle = idleCompactionEnabled(process.env, getClaudeConfigDir(), projectDir);
+        checks.push({
+            name: 'idle compaction', severity: 'ok',
+            detail: !idle
+                ? 'off'
+                : cfg.keepalive.enabled
+                    ? `on (Claude Code default): it compacts a 200K+ conversation after ~1 hour idle on the 1-hour cache. Keepalive wakes the session every ~${cfg.keepalive.interval_min}m while work is pending, which likely keeps idle compaction from running (inferred from the docs, not tested). Keepalive keeps full context warm; idle compaction makes the next message cheap but summarises. Turn one off (keepalive.enabled, or idleCompaction in settings) to pick the other.`
+                    : 'on (Claude Code default); keepalive is off, so idle compaction handles long idle sessions'
         });
     }
 

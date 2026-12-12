@@ -1,5 +1,6 @@
 import * as fs from 'fs';
 import { z } from 'zod';
+import { keepaliveUseless, type CacheTtl } from './cache-ttl';
 import type { Config } from './config';
 import type { Snapshot } from './thresholds';
 
@@ -239,6 +240,8 @@ export function keepaliveDirective(args: {
     legacyCron: KeepaliveState;
     waiter: { command: string; description: string };
     hasPendingWork?: boolean;
+    /** The main conversation's configured cache TTL (cache-ttl.ts). */
+    cacheTtl?: CacheTtl;
 }): KeepaliveDecision {
     const { cfg, snap } = args;
     const parts: string[] = [];
@@ -247,6 +250,8 @@ export function keepaliveDirective(args: {
     const wanted = cfg.keepalive.enabled
         && !(cfg.keepalive.require_pending && args.hasPendingWork === false)
         && !onUsageCredits(snap)
+        // On a 5-minute TTL (or no caching) the cache is gone long before a ping.
+        && !keepaliveUseless(args.cacheTtl ?? 'default')
         // Keepalive only makes sense with a readable subscription usage cache.
         && snap.readings.some(r => r.meter === 'five_hour' || r.meter.startsWith('weekly'));
     if (wanted && !args.waiterAlive) {

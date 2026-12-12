@@ -8,7 +8,7 @@ describe('doctor', () => {
     test('offline run produces every check with a severity', async () => {
         const checks = await runDoctor({ network: false });
         const names = checks.map(c => c.name);
-        for (const expected of ['runtime', 'credentials', 'usage cache', 'config', 'context window override', 'auto-compact window', 'model-info cache', 'state dirs', 'keepalive waiter', 'hook crashes', 'plugin version', 'session env']) {
+        for (const expected of ['runtime', 'credentials', 'usage cache', 'config', 'context window override', 'auto-compact window', 'model-info cache', 'state dirs', 'keepalive waiter', 'prompt cache TTL', 'idle compaction', 'hook crashes', 'plugin version', 'session env']) {
             expect(names).toContain(expected);
         }
         for (const c of checks) {

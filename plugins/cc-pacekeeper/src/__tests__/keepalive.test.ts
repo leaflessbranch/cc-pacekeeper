@@ -156,6 +156,14 @@ describe('keepaliveDirective', () => {
         expect(keepaliveDirective(args({ cfg })).directive).toBeNull();
     });
 
+    test('a 5-minute or disabled prompt cache → no waiter (the cache expires long before a ping)', () => {
+        expect(keepaliveDirective(args({ cacheTtl: '5m' })).directive).toBeNull();
+        expect(keepaliveDirective(args({ cacheTtl: 'off' })).directive).toBeNull();
+        expect(keepaliveDirective(args({ cacheTtl: '1h' })).directive).not.toBeNull();
+        // A legacy cron is still deleted.
+        expect(keepaliveDirective(args({ cacheTtl: '5m', legacyCron: { hasPending: true } })).directive).toContain('CronDelete');
+    });
+
     test('on usage credits → nothing', () => {
         const credits = snapWith([{ meter: 'five_hour', percent: 100, level: 'critical' }], { enabled: true });
         expect(keepaliveDirective(args({ snap: credits })).directive).toBeNull();
