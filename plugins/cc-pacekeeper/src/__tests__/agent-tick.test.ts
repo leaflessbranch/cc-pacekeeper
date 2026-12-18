@@ -62,6 +62,8 @@ function runTick(payload: Record<string, unknown>, extraEnv: Record<string, stri
     };
     // The developer's own auto-compact window override must not steer ctx% here.
     delete env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
+    delete env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE;
+    delete env.CLAUDE_PROJECT_DIR;
     const res = spawnSync('bun', ['run', '--silent', TICK], {
         input: JSON.stringify({ cwd: path.join(HOME, 'proj'), ...payload }),
         env,

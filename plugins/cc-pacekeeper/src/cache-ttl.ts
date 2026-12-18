@@ -31,16 +31,21 @@ export function mainCacheTtl(env: Record<string, string | undefined>, setting: '
     return { ttl: 'default', source: 'plan default' };
 }
 
-/** A settings key from the settings files, highest scope first: project
- * local, project, user. Managed settings are not read. A value `accept`
- * rejects (wrong type, invalid) falls through to the next scope. */
-export function readSettingFromScopes<T>(configDir: string, projectDir: string, key: string, accept: (v: unknown) => T | null): T | null {
-    const files = [
+/** Claude Code's settings files, highest scope first: project local,
+ * project, user. Managed settings are not read. */
+export function settingsFiles(configDir: string, projectDir: string): string[] {
+    return [
         path.join(projectDir, '.claude', 'settings.local.json'),
         path.join(projectDir, '.claude', 'settings.json'),
         path.join(configDir, 'settings.json')
     ];
-    for (const file of files) {
+}
+
+/** A settings key from the settings files, highest scope first (see
+ * settingsFiles). A value `accept` rejects (wrong type, invalid) falls
+ * through to the next scope. */
+export function readSettingFromScopes<T>(configDir: string, projectDir: string, key: string, accept: (v: unknown) => T | null): T | null {
+    for (const file of settingsFiles(configDir, projectDir)) {
         try {
             const v = accept((JSON.parse(fs.readFileSync(file, 'utf8')) as Record<string, unknown>)[key]);
             if (v !== null) return v;

@@ -6,8 +6,8 @@ import * as path from 'path';
 import {
     AUTO_400K_COMPACT_TOKENS, autoCompactWindow, canonicalModelId, contextPercent, exceeds400kAuto,
     isNative1MModel, ONE_M_AUTOCOMPACT_TOKENS, parseWindowEnv, parseWindowSetting,
-    readAutoCompactEnabled, readAutoCompactSetting, readContextTokens, readModelAutoCompactSetting,
-    readMostRecentModel, resolveAutoCompactWindow, resolveUsableContextWindow
+    readAutoCompactEnabled, readContextTokens, readMostRecentModel, readWindowSetting,
+    resolveAutoCompactWindow, resolveUsableContextWindow, windowSettingsByScope
 } from '../ctx-tokens';
 
 let TRANSCRIPT: string;
@@ -168,33 +168,28 @@ describe('readMostRecentModel', () => {
     });
 });
 
-/** Keep the window tests off the developer's own env and settings.json. */
+/**
+ * Keep the window tests off the developer's own env and settings files:
+ * CLAUDE_CONFIG_DIR is an empty temp dir and CLAUDE_PROJECT_DIR is
+ * `<that dir>/project`. Returns a getter for the config dir.
+ */
 function isolateAutoCompactEnv(): () => string {
+    const keys = ['CLAUDE_CODE_AUTO_COMPACT_WINDOW', 'CLAUDE_AUTOCOMPACT_PCT_OVERRIDE', 'CLAUDE_CODE_DISABLE_1M_CONTEXT',
+        'DISABLE_AUTO_COMPACT', 'CLAUDE_CONFIG_DIR', 'CLAUDE_PROJECT_DIR'];
     let dir: string;
-    let prevWindow: string | undefined;
-    let prevConfigDir: string | undefined;
-    let prevDisable1M: string | undefined;
-    let prevDisableAuto: string | undefined;
+    let prev: Record<string, string | undefined>;
     beforeEach(() => {
-        prevWindow = process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
-        prevConfigDir = process.env.CLAUDE_CONFIG_DIR;
-        prevDisable1M = process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT;
-        prevDisableAuto = process.env.DISABLE_AUTO_COMPACT;
-        delete process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
-        delete process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT;
-        delete process.env.DISABLE_AUTO_COMPACT;
+        prev = Object.fromEntries(keys.map(k => [k, process.env[k]]));
+        for (const k of keys) delete process.env[k];
         dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pace-ctx-env-'));
         process.env.CLAUDE_CONFIG_DIR = dir;
+        process.env.CLAUDE_PROJECT_DIR = path.join(dir, 'project');
     });
     afterEach(() => {
-        if (prevWindow === undefined) delete process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
-        else process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = prevWindow;
-        if (prevConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
-        else process.env.CLAUDE_CONFIG_DIR = prevConfigDir;
-        if (prevDisable1M === undefined) delete process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT;
-        else process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT = prevDisable1M;
-        if (prevDisableAuto === undefined) delete process.env.DISABLE_AUTO_COMPACT;
-        else process.env.DISABLE_AUTO_COMPACT = prevDisableAuto;
+        for (const k of keys) {
+            if (prev[k] === undefined) delete process.env[k];
+            else process.env[k] = prev[k];
+        }
         fs.rmSync(dir, { recursive: true, force: true });
     });
     return () => dir;
@@ -319,7 +314,7 @@ describe('autoCompactWindow', () => {
     });
 });
 
-describe('parseWindowSetting / readAutoCompactSetting', () => {
+describe('parseWindowSetting', () => {
     test('accepts the forms /autocompact accepts', () => {
         expect(parseWindowSetting(200000)).toBe(200_000);
         expect(parseWindowSetting('200000')).toBe(200_000);
@@ -331,42 +326,61 @@ describe('parseWindowSetting / readAutoCompactSetting', () => {
         expect(parseWindowSetting(-5)).toBeNull();
         expect(parseWindowSetting(undefined)).toBeNull();
     });
+});
 
-    // End to end: the settings file, not just the reader, moves the denominator.
-    test('resolveUsableContextWindow honors a settings.json autoCompactWindow', () => {
-        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pace-ctx-settings-e2e-'));
-        fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({ autoCompactWindow: '300k' }));
-        const prevDir = process.env.CLAUDE_CONFIG_DIR;
-        const prevWindow = process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
-        const prevDisable1M = process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT;
-        process.env.CLAUDE_CONFIG_DIR = dir;
-        delete process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
-        delete process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT;
-        try {
-            expect(resolveUsableContextWindow('claude-opus [1M]', 200_000)).toBe(267_000);
-        } finally {
-            if (prevDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
-            else process.env.CLAUDE_CONFIG_DIR = prevDir;
-            if (prevWindow !== undefined) process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = prevWindow;
-            if (prevDisable1M !== undefined) process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT = prevDisable1M;
-            fs.rmSync(dir, { recursive: true, force: true });
-        }
+// Docs, settings § Settings precedence (project local > project > user) and
+// settings-reference § modelSettings / § autoCompactWindow.
+describe('readWindowSetting: settings files', () => {
+    const configDir = isolateAutoCompactEnv();
+    const write = (file: string, obj: unknown): void => {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, typeof obj === 'string' ? obj : JSON.stringify(obj));
+    };
+    const user = () => path.join(configDir(), 'settings.json');
+    const project = () => path.join(configDir(), 'project', '.claude', 'settings.json');
+    const local = () => path.join(configDir(), 'project', '.claude', 'settings.local.json');
+
+    test('no file sets a window: null', () => {
+        expect(readWindowSetting('claude-opus-5-5')).toBeNull();
+        write(user(), '{not json');
+        expect(readWindowSetting('claude-opus-5-5')).toBeNull();
+        expect(windowSettingsByScope()).toEqual([]);
     });
 
-    test('reads autoCompactWindow from settings.json under CLAUDE_CONFIG_DIR', () => {
-        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pace-ctx-settings-'));
-        fs.writeFileSync(path.join(dir, 'settings.json'), JSON.stringify({ autoCompactWindow: '300k' }));
-        const prev = process.env.CLAUDE_CONFIG_DIR;
-        process.env.CLAUDE_CONFIG_DIR = dir;
-        try {
-            expect(readAutoCompactSetting()).toBe(300_000);
-            fs.writeFileSync(path.join(dir, 'settings.json'), '{not json');
-            expect(readAutoCompactSetting()).toBeNull();
-        } finally {
-            if (prev === undefined) delete process.env.CLAUDE_CONFIG_DIR;
-            else process.env.CLAUDE_CONFIG_DIR = prev;
-            fs.rmSync(dir, { recursive: true, force: true });
-        }
+    test('in one file the model entry beats the top-level key, "auto" included, in any form of the id', () => {
+        write(user(), { autoCompactWindow: 300000, modelSettings: {
+            'claude-opus-5-5': { autoCompactWindow: 1000000 },
+            'claude-fable-5-2': { autoCompactWindow: 'auto' },
+            'claude-haiku-5-5': { effortLevel: 'high' }
+        } });
+        expect(readWindowSetting('claude-opus-5-5[1m]')).toEqual({ window: 1_000_000, file: user(), perModel: true });
+        expect(readWindowSetting('claude-fable-5-2')?.window).toBe('auto');
+        expect(readWindowSetting('claude-haiku-5-5')).toEqual({ window: 300_000, file: user(), perModel: false });
+        expect(readWindowSetting(undefined)?.window).toBe(300_000);
+    });
+
+    test('across files the highest one that sets either decides: local, then project, then user', () => {
+        write(user(), { modelSettings: { 'claude-opus-5-5': { autoCompactWindow: 1000000 } } });
+        expect(readWindowSetting('claude-opus-5-5')?.file).toBe(user());
+        write(project(), { autoCompactWindow: 500000 });
+        expect(readWindowSetting('claude-opus-5-5')).toEqual({ window: 500_000, file: project(), perModel: false });
+        write(local(), { modelSettings: { 'claude-opus-5-5': { autoCompactWindow: 'auto' } } });
+        expect(readWindowSetting('claude-opus-5-5')).toEqual({ window: 'auto', file: local(), perModel: true });
+        // the local file says nothing about this model, so the project file decides
+        expect(readWindowSetting('claude-sonnet-5-5')?.file).toBe(project());
+        expect(windowSettingsByScope().map(s => s.file)).toEqual([local(), project(), user()]);
+    });
+
+    // End to end: the settings file, not just the reader, moves the denominator.
+    test('resolveUsableContextWindow follows the settings files', () => {
+        write(user(), { autoCompactWindow: '300k', modelSettings: { 'claude-opus-5-5': { autoCompactWindow: 1000000 }, 'claude-fable-5-2': { autoCompactWindow: 'auto' } } });
+        expect(resolveUsableContextWindow('claude-opus [1M]', 200_000)).toBe(267_000);
+        expect(resolveUsableContextWindow('claude-opus-5-5[1m]', 200_000, 1_000_000)).toBe(ONE_M_AUTOCOMPACT_TOKENS);
+        expect(resolveUsableContextWindow('claude-fable-5-2', 200_000, 1_000_000)).toBe(AUTO_400K_COMPACT_TOKENS);
+        write(project(), { modelSettings: { 'claude-fable-5-2': { autoCompactWindow: 500000 } } });
+        expect(resolveUsableContextWindow('claude-fable-5-2', 200_000, 1_000_000)).toBe(467_000);
+        // an explicit projectDir beats CLAUDE_PROJECT_DIR
+        expect(resolveUsableContextWindow('claude-fable-5-2', 200_000, 1_000_000, { projectDir: path.join(configDir(), 'elsewhere') })).toBe(AUTO_400K_COMPACT_TOKENS);
     });
 });
 
@@ -455,33 +469,23 @@ describe('400K auto default and per-model sizes', () => {
     });
 
     test('auto on a native-1M model is ~367k; auto-compaction off keeps ~967k', () => {
-        expect(autoCompactWindow(1_000_000, {}, null, { model: 'claude-opus-5-5', modelSetting: null }))
+        expect(autoCompactWindow(1_000_000, {}, null, { model: 'claude-opus-5-5' }))
             .toEqual({ tokens: AUTO_400K_COMPACT_TOKENS, source: 'auto-400k' });
-        expect(autoCompactWindow(1_000_000, {}, null, { model: 'claude-opus-5-5', modelSetting: null, autoCompact: false }))
+        expect(autoCompactWindow(1_000_000, {}, null, { model: 'claude-opus-5-5', autoCompact: false }))
             .toEqual({ tokens: ONE_M_AUTOCOMPACT_TOKENS, source: 'model-default' });
-        expect(autoCompactWindow(1_000_000, {}, null, { model: 'claude-opus-4-6', modelSetting: null }))
+        expect(autoCompactWindow(1_000_000, {}, null, { model: 'claude-opus-4-6' }))
             .toEqual({ tokens: ONE_M_AUTOCOMPACT_TOKENS, source: 'model-default' });
-        expect(autoCompactWindow(200_000, {}, null, { model: 'claude-opus-5-5', modelSetting: null }))
+        expect(autoCompactWindow(200_000, {}, null, { model: 'claude-opus-5-5' }))
             .toEqual({ tokens: 200_000, source: 'model-default' });
     });
 
-    test('a modelSettings size beats the top-level setting; "auto" there beats it too', () => {
-        expect(autoCompactWindow(1_000_000, {}, 300_000, { model: 'claude-opus-5-5', modelSetting: 1_000_000 }))
-            .toEqual({ tokens: 967_000, source: 'model-settings' });
-        expect(autoCompactWindow(1_000_000, {}, 300_000, { model: 'claude-opus-5-5', modelSetting: 'auto' }))
+    test('a settings size beats auto; a settings "auto" is auto; the env var beats both', () => {
+        expect(autoCompactWindow(1_000_000, {}, 1_000_000, { model: 'claude-opus-5-5' }))
+            .toEqual({ tokens: ONE_M_AUTOCOMPACT_TOKENS, source: 'settings' });
+        expect(autoCompactWindow(1_000_000, {}, 'auto', { model: 'claude-opus-5-5' }))
             .toEqual({ tokens: AUTO_400K_COMPACT_TOKENS, source: 'auto-400k' });
-        expect(autoCompactWindow(1_000_000, { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '500k' }, null, { model: 'claude-opus-5-5', modelSetting: 1_000_000 }))
+        expect(autoCompactWindow(1_000_000, { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '500k' }, 1_000_000, { model: 'claude-opus-5-5' }))
             .toEqual({ tokens: 467_000, source: 'env' });
-    });
-
-    test('reads modelSettings from settings.json, matching any form of the id', () => {
-        writeSettings({ autoCompactWindow: 300000, modelSettings: { 'claude-opus-5-5': { autoCompactWindow: 1000000 }, 'claude-fable-5-2': { autoCompactWindow: 'auto' } } });
-        expect(readModelAutoCompactSetting('claude-opus-5-5[1m]')).toBe(1_000_000);
-        expect(readModelAutoCompactSetting('claude-fable-5-2')).toBe('auto');
-        expect(readModelAutoCompactSetting('claude-sonnet-5-5')).toBeNull();
-        expect(resolveUsableContextWindow('claude-opus-5-5[1m]', 200_000, 1_000_000)).toBe(967_000);
-        expect(resolveUsableContextWindow('claude-fable-5-2', 200_000, 1_000_000)).toBe(AUTO_400K_COMPACT_TOKENS);
-        expect(resolveUsableContextWindow('claude-sonnet-5-5', 200_000, 1_000_000)).toBe(267_000);
     });
 
     test('autoCompactEnabled false in settings keeps ~967k for a native-1M model', () => {
@@ -494,7 +498,7 @@ describe('400K auto default and per-model sizes', () => {
         expect(exceeds400kAuto('auto-400k', ctx(410_000))).toBe(true);
         expect(exceeds400kAuto('auto-400k', ctx(390_000))).toBe(false);
         expect(exceeds400kAuto('auto-400k', ctx(410_000, true))).toBe(false);
-        expect(exceeds400kAuto('model-settings', ctx(900_000))).toBe(false);
+        expect(exceeds400kAuto('settings', ctx(900_000))).toBe(false);
         expect(exceeds400kAuto('auto-400k', null)).toBe(false);
     });
 });

@@ -27,6 +27,8 @@ function sandbox(): string {
 function tick(home: string, payload: Record<string, unknown>): string {
     const env: Record<string, string | undefined> = { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: path.join(home, '.claude') };
     delete env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
+    delete env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE;
+    delete env.CLAUDE_PROJECT_DIR;
     delete env.CLAUDE_CODE_DISABLE_1M_CONTEXT;
     const res = spawnSync('bun', ['run', TICK], {
         input: JSON.stringify({ session_id: 'win-1', cwd: path.join(home, 'proj'), transcript_path: path.join(home, 't.jsonl'), ...payload }),

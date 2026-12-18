@@ -3,6 +3,7 @@ import * as path from 'path';
 import { z } from 'zod';
 import { DEFAULT_CONTEXT_WINDOW_SIZE, getContextConfig } from './vendor/model-context';
 import { getClaudeConfigDir } from './vendor/claude-config-dir';
+import { settingsFiles } from './cache-ttl';
 import { readCachedMaxInputTokens } from './model-info';
 
 /**
@@ -208,21 +209,6 @@ export function parseWindowSetting(raw: unknown): number | null {
     return n >= 100 && n <= 1000 ? Math.round(n * 1_000) : Math.round(n);
 }
 
-function readUserSettings(): Record<string, unknown> | null {
-    try {
-        const raw = fs.readFileSync(path.join(getClaudeConfigDir(), 'settings.json'), 'utf8');
-        const parsed = JSON.parse(raw) as unknown;
-        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;
-    } catch {
-        return null;
-    }
-}
-
-/** Top-level `autoCompactWindow` from Claude Code's user settings.json, or null. */
-export function readAutoCompactSetting(): number | null {
-    return parseWindowSetting(readUserSettings()?.autoCompactWindow);
-}
-
 /**
  * Canonical form of a model id for `modelSettings` lookups. Claude Code
  * "writes each entry under the model's canonical name, such as
@@ -242,23 +228,57 @@ export function canonicalModelId(model: string): string {
     return id;
 }
 
+export interface ScopeWindowSettings {
+    file: string;
+    /** `modelSettings[<id>].autoCompactWindow`, keyed by canonical model id. */
+    perModel: Map<string, number | 'auto'>;
+    /** The top-level `autoCompactWindow`, or null. */
+    topLevel: number | null;
+}
+
 /**
- * The per-model `modelSettings[<model>].autoCompactWindow` from Claude Code's
- * user settings.json (where `/autocompact` saves since 2.1.288, and where the
- * one-time "Autocompact now defaults to 400k tokens" prompt's Keep saves 1M):
- * a token count, `'auto'`, or null when the model has no entry.
+ * The auto-compact window settings in each Claude Code settings file that
+ * sets one, highest precedence first (project local, project, user; see
+ * settingsFiles). Managed and server-managed settings, `--settings` files and
+ * the `--autocompact` flag are not visible to a hook.
  */
-export function readModelAutoCompactSetting(model: string | undefined): number | 'auto' | null {
-    if (!model) return null;
-    const ms = readUserSettings()?.modelSettings;
-    if (!ms || typeof ms !== 'object' || Array.isArray(ms)) return null;
-    const want = canonicalModelId(model);
-    for (const [key, entry] of Object.entries(ms as Record<string, unknown>)) {
-        if (canonicalModelId(key) !== want) continue;
-        if (!entry || typeof entry !== 'object') return null;
-        const v = (entry as Record<string, unknown>).autoCompactWindow;
-        if (typeof v === 'string' && v.trim().toLowerCase() === 'auto') return 'auto';
-        return parseWindowSetting(v);
+export function windowSettingsByScope(projectDir: string = process.env.CLAUDE_PROJECT_DIR ?? process.cwd()): ScopeWindowSettings[] {
+    const out: ScopeWindowSettings[] = [];
+    for (const file of settingsFiles(getClaudeConfigDir(), projectDir)) {
+        let parsed: unknown;
+        try { parsed = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { continue; }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+        const settings = parsed as Record<string, unknown>;
+        const perModel = new Map<string, number | 'auto'>();
+        const ms = settings.modelSettings;
+        if (ms && typeof ms === 'object' && !Array.isArray(ms)) {
+            for (const [key, entry] of Object.entries(ms as Record<string, unknown>)) {
+                const v = entry && typeof entry === 'object' ? (entry as Record<string, unknown>).autoCompactWindow : undefined;
+                const w = typeof v === 'string' && v.trim().toLowerCase() === 'auto' ? 'auto' : parseWindowSetting(v);
+                if (w !== null) perModel.set(canonicalModelId(key), w);
+            }
+        }
+        const topLevel = parseWindowSetting(settings.autoCompactWindow);
+        if (perModel.size > 0 || topLevel !== null) out.push({ file, perModel, topLevel });
+    }
+    return out;
+}
+
+/**
+ * The window the settings files give `model`: a token count, or `'auto'`.
+ * The highest-precedence file that sets either a size for this model or a
+ * top-level size decides, and within that file the model's entry wins (docs,
+ * settings-reference § modelSettings and § autoCompactWindow; `/autocompact`
+ * saves the per-model entry, and Keep on the one-time 400K prompt saves 1M).
+ * The docs state the cross-file rule for effortLevel; it is assumed here.
+ * Null when no file sets one.
+ */
+export function readWindowSetting(model: string | undefined, projectDir?: string): { window: number | 'auto'; file: string; perModel: boolean } | null {
+    const id = model ? canonicalModelId(model) : undefined;
+    for (const s of windowSettingsByScope(projectDir)) {
+        const per = id !== undefined ? s.perModel.get(id) : undefined;
+        if (per !== undefined) return { window: per, file: s.file, perModel: true };
+        if (s.topLevel !== null) return { window: s.topLevel, file: s.file, perModel: false };
     }
     return null;
 }
@@ -309,27 +329,28 @@ export function readAutoCompactEnabled(): boolean {
     }
 }
 
-export type AutoCompactSource = 'env' | 'model-settings' | 'settings' | 'auto-400k' | 'auto-raised' | 'model-default';
+export type AutoCompactSource = 'env' | 'settings' | 'auto-400k' | 'auto-raised' | 'model-default';
 
 export interface AutoCompactOpts {
     /** The session's model id, for `modelSettings` and the native-1M test. */
     model?: string;
-    /** A per-model `modelSettings` value already read (tests); undefined reads settings.json. */
-    modelSetting?: number | 'auto' | null;
     /** This session was seen past 400K without compacting: `auto` is not 400K here. */
     raised?: boolean;
     /** Auto-compaction on (default true). Off, a session runs to its limit. */
     autoCompact?: boolean;
+    /** Where the project's settings files live (default: CLAUDE_PROJECT_DIR, else cwd). */
+    projectDir?: string;
 }
 
 /**
  * The token count at which Claude Code compacts a conversation on a model
  * whose window is `maxTokens`. This is the ctx% denominator: the meter reads
  * 100% exactly when compaction is due, matching Claude Code's own meter.
- * Precedence mirrors Claude Code: CLAUDE_CODE_AUTO_COMPACT_WINDOW → the
- * model's `modelSettings` entry → the top-level `autoCompactWindow` user
- * setting → `auto`. A window set explicitly is clamped to [100K, 1M], capped at the
- * model's window, and compacts AUTOCOMPACT_RESERVE_TOKENS below that.
+ * The window, in Claude Code's order: CLAUDE_CODE_AUTO_COMPACT_WINDOW, then
+ * the settings files (`settingsWindow`; undefined reads them, see
+ * readWindowSetting), then `auto`. A window set explicitly is clamped to
+ * [100K, 1M], capped at the model's window, and compacts
+ * AUTOCOMPACT_RESERVE_TOKENS below that.
  *
  * `auto` is the model default: ~367K on a current native-1M model (400K
  * window, Claude Code 2.1.334+), unless this session has already run past
@@ -344,15 +365,15 @@ export interface AutoCompactOpts {
 export function autoCompactWindow(
     maxTokens: number,
     env: NodeJS.ProcessEnv = process.env,
-    settingsWindow: number | null = readAutoCompactSetting(),
+    settingsWindow?: number | 'auto' | null,
     opts: AutoCompactOpts = {}
 ): { tokens: number; source: AutoCompactSource } {
+    const explicit = (window: number, source: AutoCompactSource) =>
+        ({ tokens: compactionPoint(Math.min(clampAutoCompact(window), maxTokens)), source });
     const fromEnv = parseWindowEnv(env.CLAUDE_CODE_AUTO_COMPACT_WINDOW);
-    if (fromEnv !== null) return { tokens: compactionPoint(Math.min(clampAutoCompact(fromEnv), maxTokens)), source: 'env' };
-    const perModel = opts.modelSetting !== undefined ? opts.modelSetting : readModelAutoCompactSetting(opts.model);
-    if (typeof perModel === 'number') return { tokens: compactionPoint(Math.min(clampAutoCompact(perModel), maxTokens)), source: 'model-settings' };
-    // A per-model "auto" beats the top-level key in the same file.
-    if (perModel !== 'auto' && settingsWindow !== null) return { tokens: compactionPoint(Math.min(clampAutoCompact(settingsWindow), maxTokens)), source: 'settings' };
+    if (fromEnv !== null) return explicit(fromEnv, 'env');
+    const fromSettings = settingsWindow !== undefined ? settingsWindow : readWindowSetting(opts.model, opts.projectDir)?.window ?? null;
+    if (typeof fromSettings === 'number') return explicit(fromSettings, 'settings');
     if (maxTokens >= 1_000_000) {
         if ((opts.autoCompact ?? true) && isNative1MModel(opts.model)) {
             return opts.raised
@@ -405,7 +426,7 @@ export function resolveUsableContextWindow(
     model?: string,
     configOverride?: number,
     harnessWindow?: number,
-    opts: { raised?: boolean } = {}
+    opts: { raised?: boolean; projectDir?: string } = {}
 ): number {
     return resolveAutoCompactWindow(model, configOverride, harnessWindow, opts).tokens;
 }
@@ -416,12 +437,13 @@ export function resolveAutoCompactWindow(
     model?: string,
     configOverride?: number,
     harnessWindow?: number,
-    opts: { raised?: boolean } = {}
+    opts: { raised?: boolean; projectDir?: string } = {}
 ): { tokens: number; source: AutoCompactSource } {
-    return autoCompactWindow(resolveMaxTokens(model, configOverride, harnessWindow), process.env, readAutoCompactSetting(), {
+    return autoCompactWindow(resolveMaxTokens(model, configOverride, harnessWindow), process.env, undefined, {
         model,
         raised: opts.raised,
-        autoCompact: readAutoCompactEnabled()
+        autoCompact: readAutoCompactEnabled(),
+        projectDir: opts.projectDir
     });
 }
 

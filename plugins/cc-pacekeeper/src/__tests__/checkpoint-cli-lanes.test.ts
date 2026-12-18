@@ -358,13 +358,19 @@ describe('save: goal lock', () => {
         // 50_000 / 200_000 = 25%, as long as the developer's own window
         // overrides stay out of it.
         const prevWindow = process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
+        const prevPct = process.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE;
+        const prevProject = process.env.CLAUDE_PROJECT_DIR;
         process.env.CLAUDE_CONFIG_DIR = cfgDir;
         delete process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
+        delete process.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE;
+        delete process.env.CLAUDE_PROJECT_DIR;
         try {
             await save(['--name', 'lane', '--session-id', 'sid-9', '--body-file', bodyFile('## Goal\nG\n')]);
         } finally {
             if (prev === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = prev;
             if (prevWindow !== undefined) process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = prevWindow;
+            if (prevPct !== undefined) process.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE = prevPct;
+            if (prevProject !== undefined) process.env.CLAUDE_PROJECT_DIR = prevProject;
         }
         const saved = listActive(CWD, CHECKPOINT_DIR)[0]!;
         expect(saved.frontmatter.session_id).toBe('sid-9');
