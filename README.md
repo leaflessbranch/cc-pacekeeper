@@ -2,7 +2,7 @@
 
 A Claude Code plugin that hands monitoring of context window, 5-hour session block, and weekly usage limits over to Claude itself — so it can pace, warn, and checkpoint work before hitting a wall.
 
-**Status:** v0.10.2 — the context meter follows Claude Code's 400K auto-compact default; v0.10.1 removed the "A hook blocked your prompt" notifications from keepalive; v0.10.0 added an experimental, opt-in [Codex package](#codex-package-experimental). See [what's new](#new-in-v010) and the [changelog](CHANGELOG.md).
+**Status:** v0.11.0 — checkpoints carry constraints, decisions and dependencies, and `/clear` picks the checkpoint back up; v0.10.2 made the context meter follow Claude Code's 400K auto-compact default; v0.10.1 removed the "A hook blocked your prompt" notifications from keepalive; v0.10.0 added an experimental, opt-in [Codex package](#codex-package-experimental). See [what's new](#new-in-v011) and the [changelog](CHANGELOG.md).
 
 ![cc-pacekeeper in action](docs/demo.gif)
 
@@ -17,6 +17,12 @@ Three meters tracked:
 - **Weekly limits** — all-models, Sonnet-only, Opus-only
 
 Plus **extra-usage credits** state, so when limits approach Claude can ask whether to keep going on pay-as-you-go or checkpoint and resume after reset.
+
+### New in v0.11
+
+- **A tested checkpoint template** — saves now ask for constraints, decisions (with what each replaced and what was rejected) and what each open step depends on. In a six-cycle test this kept most of the structure that plain markdown used to lose; links between finished work could still be lost.
+- **`resume` prints a view that fits** — at most `checkpoint.resume_budget_chars` characters (default 25,000, at most 28,000), keeping Goal, Next, In flight and Open questions (cut from their ends only if they alone exceed the budget) and naming what was left out. The checkpoint re-injected after a compaction is shortened the same way, so Next survives, and no hook injection exceeds Claude Code's 10,000-character limit.
+- **`/clear` resumes what was saved** — the fresh session is told to run `resume` for the checkpoint the cleared session saved (`checkpoint.resume_after_clear`, default on). `checkpoint.resume_mode: "clear"` makes the critical-context directive finish the step, save again and hand you a clean point to `/clear`; the default `"compact"` is unchanged.
 
 ### New in v0.10
 

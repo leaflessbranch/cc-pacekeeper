@@ -6,6 +6,49 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.11.0]
+
+### Added
+
+- **`/clear` hand-off.** A `SessionEnd` hook records a `/clear`; the next
+  `SessionStart` (source `clear`) of the same Claude Code process tells the
+  fresh session to run `resume` for the checkpoint the cleared session saved.
+  It needs `CLAUDE_PID`; a session that saved nothing, or a start without it,
+  gets the usual banner, never another session's checkpoint. Config: `checkpoint.resume_after_clear` (default true).
+- **`checkpoint.resume_mode`** (`compact`, the default, or `clear`). In `clear`
+  mode the critical-context directive has Claude finish the step in progress,
+  save again and tell you the checkpoint is ready to `/clear`.
+- **Template sections.** `save` asks for Constraints and Decisions, and for what
+  each open step depends on. In a six-cycle test this template and skill text
+  scored 80 of 84 facts against 73 for the previous ones (one run); two skill
+  sentences were changed afterwards.
+
+### Changed
+
+- `resume` and `peek` print at most `checkpoint.resume_budget_chars` characters
+  (default 25,000, at most 28,000), keeping Goal, Next, In flight and Open
+  questions (cut from their ends only if they alone exceed the budget), then
+  Constraints, Decisions, the newest Status lines and the rest, each keeping its
+  start, and naming what was left out. Behaviour change: a checkpoint over 25,000
+  characters is no longer printed whole; the file is the full text.
+- The checkpoint re-injected after a compaction is shortened by section instead
+  of cut at 8,000 characters, so Next and the step in flight survive.
+- No hook injection exceeds 10,000 characters; text over 9,950 is cut at a line
+  break or space and marked.
+- Fixed: a branch named `4821`, `true` or `null` crashed list, save, resume and
+  peek; such names are now quoted when written and read back as text.
+- `resume` prints the path the checkpoint was moved to on its `File:` line.
+- Fixed: an exact lane name wins over a list index in `resume`, `peek` and
+  `discard`, so a lane named `2` or `4821` is found instead of resuming the
+  second checkpoint or reporting an index out of range. Bare `discard` still
+  takes the newest.
+- `resume` that cannot archive the checkpoint now still prints it, says it is
+  still active, and exits non-zero.
+- The startup banner's `Goal:` line is cut at 300 characters, so a long goal
+  no longer pushes out the line telling you to run `resume`.
+- The checkpoint skill's save rules (do not connect what the session did not
+  connect; mark only what no tool result showed as unverified).
+
 ## [0.10.2]
 
 ### Fixed

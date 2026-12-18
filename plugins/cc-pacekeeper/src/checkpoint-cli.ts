@@ -22,6 +22,7 @@ import {
 import { contextPercent, readContextTokens, resolveSessionWindow } from './ctx-tokens';
 import { readUsageCacheFile } from './vendor/usage-fetch';
 import { projectRootFromTranscript, resolveProjectRoot, transcriptPathForSession, worktreeInfo } from './resolve-root';
+import { budgetMarkdown } from './checkpoint-view';
 import { archiveHandoff, listHandoffs, writeHandoff } from './agent-budget';
 import { formatDoctorReport, runDoctor } from './doctor';
 
@@ -81,20 +82,26 @@ function buildSavePrompt(cwd: string): void {
         '## Goal',
         '<the user\'s request in their own words, quoted verbatim; on later saves in this lane copy the lane goal verbatim — progress goes under Status>',
         '',
+        '## Constraints',
+        '<rules and limits the user set, in their words; or "none">',
+        '',
         '## Status',
-        '<where we are in the plan; bullet list of completed steps>',
+        '<where we are in the plan; bullet list of completed steps; mark UNVERIFIED: (and how to check it) only what no tool result this session showed>',
         '',
         '## In flight',
-        '<the exact step interrupted, with enough detail for fresh-session resume>',
+        '<the exact step interrupted, with enough detail for fresh-session resume; for each open step, what it depends on or is blocked by>',
         '',
         '## Next',
-        '<the next concrete step>',
+        '<the next concrete step, and what it waits on>',
+        '',
+        '## Decisions',
+        '<current decisions and settings with their values, what each replaced, and approaches rejected (do not retry)>',
         '',
         '## Open questions',
-        '<anything blocked on user input; or "none">',
+        '<every question still open for the user, and answered ones with the answer; or "none">',
         '',
         '## References',
-        '- <plan/PR/issue/related-file>'
+        '- <every file, branch, PR, issue, doc, command or URL the work depends on, and what it is for>'
     ].join('\n');
     process.stdout.write(tpl);
     process.stderr.write(`\nFill in the template above and re-invoke with --body or via the /cc-pacekeeper:checkpoint skill in cwd ${cwd}.\n`);
@@ -268,6 +275,11 @@ function resolveTarget(selector: string | undefined, active: Checkpoint[]): Chec
         process.stdout.write('\nRe-run with a lane name or index, e.g. `resume <name>` or `resume 2`.\n');
         return null;
     }
+    // An exact lane name wins over an index: a lane may be named "2" or "4821".
+    // A raw branch name (e.g. "feat/x") is sanitized to match its lane.
+    const lane = sanitizeLaneName(selector);
+    const found = active.find(c => laneOf(c.frontmatter) === lane);
+    if (found) return found;
     const n = parseInt(selector, 10);
     if (!Number.isNaN(n) && String(n) === selector) {
         if (n < 1 || n > active.length) {
@@ -276,24 +288,18 @@ function resolveTarget(selector: string | undefined, active: Checkpoint[]): Chec
         }
         return active[n - 1]!;
     }
-    // Sanitize the selector so a raw branch name (e.g. "feat/x") matches its lane.
-    const lane = sanitizeLaneName(selector);
-    const found = active.find(c => laneOf(c.frontmatter) === lane);
-    if (!found) {
-        process.stdout.write(`No active checkpoint in lane "${lane}". Use \`list\` to see available lanes.\n`);
-        return null;
-    }
-    return found;
+    process.stdout.write(`No active checkpoint in lane "${lane}". Use \`list\` to see available lanes.\n`);
+    return null;
 }
 
-function printOrientation(ckpt: Checkpoint): void {
+function printOrientation(ckpt: Checkpoint, budget: number): void {
     process.stdout.write('=== Checkpoint orientation ===\n');
     process.stdout.write(`File: ${ckpt.path}\n`);
     process.stdout.write(`Lane: ${laneOf(ckpt.frontmatter)}\n`);
     process.stdout.write(`Created: ${ckpt.frontmatter.created_at}\n`);
     if (ckpt.frontmatter.git_branch) process.stdout.write(`Git: ${ckpt.frontmatter.git_branch} @ ${ckpt.frontmatter.git_head ?? '?'}\n`);
     process.stdout.write('\n');
-    process.stdout.write(ckpt.body + '\n');
+    process.stdout.write(budgetMarkdown(ckpt.body, budget).text + '\n');
     process.stdout.write('\n=== End checkpoint ===\n');
     // Auto-loop wake re-arming: if the block-reset wake time is still ahead,
     // the checkpoint being resumed manually (e.g. in-session) means whatever
@@ -362,7 +368,7 @@ export function verbPeek(args: Args, cwd: string, cfg: ReturnType<typeof loadCon
     const active = listActive(cwd, cfg.checkpoint_dir_name);
     const ckpt = resolveTarget(args.positional[0], active);
     if (!ckpt) { process.exitCode = active.length === 0 ? 0 : 1; return; }
-    printOrientation(ckpt);
+    printOrientation(ckpt, cfg.checkpoint.resume_budget_chars);
 }
 
 export function verbResume(args: Args, cwd: string, cfg: ReturnType<typeof loadConfig>): void {
@@ -370,18 +376,24 @@ export function verbResume(args: Args, cwd: string, cfg: ReturnType<typeof loadC
     const ckpt = resolveTarget(args.positional[0], active);
     if (!ckpt) { process.exitCode = active.length === 0 ? 0 : (args.positional[0] ? 1 : 0); return; }
 
-    printOrientation(ckpt);
-
     // Same rule as `save`: record the resuming session only when its id is the
     // one with a transcript (see verbSave).
     const sidFlag = sessionIdFlagOf(args);
     const sessionId = sidFlag && transcriptPathForSession(sidFlag) ? sidFlag : undefined;
-    const moved = archiveCheckpoint(ckpt, 'resumed', cwd, cfg.checkpoint_dir_name, {
-        resumed_at: new Date().toISOString(),
-        ...(sessionId ? { resumed_by_session: sessionId } : {})
-    });
+    let moved: string | null = null;
+    try {
+        moved = archiveCheckpoint(ckpt, 'resumed', cwd, cfg.checkpoint_dir_name, {
+            resumed_at: new Date().toISOString(),
+            ...(sessionId ? { resumed_by_session: sessionId } : {})
+        });
+    } catch { /* reported below */ }
+    // The File: line names where the file is now, not where it was.
+    printOrientation(moved ? { ...ckpt, path: moved } : ckpt, cfg.checkpoint.resume_budget_chars);
     if (moved) {
         process.stdout.write(`\nCheckpoint marked resumed and moved to: ${moved}\n`);
+    } else {
+        process.stdout.write(`\nThis checkpoint could not be archived and is still active: ${ckpt.path}\n`);
+        process.exitCode = 1;
     }
 
     if (args.flags.worktree === true) {
@@ -392,10 +404,10 @@ export function verbResume(args: Args, cwd: string, cfg: ReturnType<typeof loadC
 export function verbDiscard(args: Args, cwd: string, cfg: ReturnType<typeof loadConfig>): void {
     const reason = typeof args.flags.reason === 'string' ? args.flags.reason : '(no reason given)';
     const active = listActive(cwd, cfg.checkpoint_dir_name);
-    // Discard has always defaulted to the newest active (index 1) rather than
-    // requiring a selector; preserve that when nothing is given.
-    const selector = args.positional[0] ?? (active.length > 0 ? '1' : undefined);
-    const ckpt = resolveTarget(selector, active);
+    // Discard has always defaulted to the newest active rather than requiring a
+    // selector; preserve that when nothing is given (not as index "1": a lane
+    // may be named that).
+    const ckpt = args.positional[0] === undefined && active.length > 0 ? active[0]! : resolveTarget(args.positional[0], active);
     if (!ckpt) { process.exitCode = active.length === 0 ? 0 : 1; return; }
     const moved = archiveCheckpoint(ckpt, 'superseded', cwd, cfg.checkpoint_dir_name, { discard_reason: reason });
     process.stdout.write(moved ? `Discarded → ${moved}\n` : 'Discard failed.\n');

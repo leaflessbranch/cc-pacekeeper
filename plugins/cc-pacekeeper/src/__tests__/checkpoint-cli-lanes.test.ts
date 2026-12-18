@@ -496,3 +496,82 @@ describe('save: root anchored from the session transcript', () => {
         }
     });
 });
+
+describe('save: template without a body', () => {
+    const TEMPLATE = [
+        '## Goal',
+        '<the user\'s request in their own words, quoted verbatim; on later saves in this lane copy the lane goal verbatim — progress goes under Status>',
+        '',
+        '## Constraints',
+        '<rules and limits the user set, in their words; or "none">',
+        '',
+        '## Status',
+        '<where we are in the plan; bullet list of completed steps; mark UNVERIFIED: (and how to check it) only what no tool result this session showed>',
+        '',
+        '## In flight',
+        '<the exact step interrupted, with enough detail for fresh-session resume; for each open step, what it depends on or is blocked by>',
+        '',
+        '## Next',
+        '<the next concrete step, and what it waits on>',
+        '',
+        '## Decisions',
+        '<current decisions and settings with their values, what each replaced, and approaches rejected (do not retry)>',
+        '',
+        '## Open questions',
+        '<every question still open for the user, and answered ones with the answer; or "none">',
+        '',
+        '## References',
+        '- <every file, branch, PR, issue, doc, command or URL the work depends on, and what it is for>'
+    ].join('\n');
+
+    test('prints the tested template and exits 2', () => {
+        const home = fs.mkdtempSync(path.join(os.tmpdir(), 'pace-home-'));
+        fs.mkdirSync(FIXTURE_BASE, { recursive: true });
+        const proj = fs.mkdtempSync(path.join(FIXTURE_BASE, 'template-'));
+        try {
+            execFileSync('git', ['init', '-q', '-b', 'main', proj]);
+            const res = spawnSync('bun', ['run', '--silent', CLI, 'save', '--name', 'lane'], {
+                cwd: proj, input: '', encoding: 'utf8', env: { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: path.join(home, '.claude') }
+            });
+            expect(res.status).toBe(2);
+            expect(res.stdout).toBe(TEMPLATE);
+        } finally {
+            fs.rmSync(home, { recursive: true, force: true });
+            fs.rmSync(proj, { recursive: true, force: true });
+        }
+    });
+});
+
+describe('peek: the printed body respects resume_budget_chars', () => {
+    const bigBody = (): string => `## Goal\nG\n\n## Status\n${Array.from({ length: 600 }, (_, i) => `- step ${i} ${'z'.repeat(60)}`).join('\n')}\n\n## Next\nDo the next thing.\n`;
+    const printed = (out: string): string => out.slice(out.indexOf('\n\n') + 2, out.indexOf('\n=== End checkpoint ==='));
+
+    test('a 40K checkpoint prints within the default and within a configured budget', () => {
+        saveCheckpoint({ cwd: CWD, checkpointDirName: CHECKPOINT_DIR, frontmatter: { name: 'big' }, body: bigBody() });
+        expect(bigBody().length).toBeGreaterThan(40_000);
+
+        const out = captureStdout(() => verbPeek(parseArgs(['peek', 'big']), CWD, cfg));
+        expect(printed(out).length).toBeLessThanOrEqual(cfg.checkpoint.resume_budget_chars + 1);
+        expect(printed(out)).toContain('Do the next thing.');
+
+        const small = { ...cfg, checkpoint: { ...cfg.checkpoint, resume_budget_chars: 5_000 } };
+        const out2 = captureStdout(() => verbPeek(parseArgs(['peek', 'big']), CWD, small));
+        expect(printed(out2).length).toBeLessThanOrEqual(5_001);
+        expect(printed(out2)).toContain('Do the next thing.');
+        expect(out2).toContain('Not shown to keep this view short');
+    });
+});
+
+describe('resume: the File line names where the file is now', () => {
+    test('the printed path exists and is the archived one', () => {
+        saveCheckpoint({ cwd: CWD, checkpointDirName: CHECKPOINT_DIR, frontmatter: { name: 'lane' }, body: '## Goal\nG\n' });
+        const original = listActive(CWD, CHECKPOINT_DIR)[0]!.path;
+        const out = captureStdout(() => verbResume(parseArgs(['resume', 'lane']), CWD, cfg));
+        const printed = /^File: (.*)$/m.exec(out)![1]!;
+        expect(printed).not.toBe(original);
+        expect(fs.existsSync(printed)).toBe(true);
+        expect(printed).toContain(`${path.sep}archive${path.sep}`);
+        expect(out).toContain(`moved to: ${printed}`);
+        expect(fs.existsSync(original)).toBe(false);
+    });
+});

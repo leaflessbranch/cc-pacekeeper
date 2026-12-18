@@ -31,6 +31,8 @@ import { isAway, isOnline } from './presence';
 import { fetchUsageData, readUsageCacheFile } from './vendor/usage-fetch';
 import type { UsageData } from './vendor/usage-types';
 import { fetchAndCacheMaxInputTokens, readCachedMaxInputTokens } from './model-info';
+import { budgetMarkdown } from './checkpoint-view';
+import { recordClear, takeClear } from './clear-handoff';
 import {
     effectivePause,
     formatPauseDirective,
@@ -87,6 +89,17 @@ async function main(): Promise<void> {
     // from being starved by (or clobbering) the main thread's shared session_id.
     const agentId = stdin.agent_id;
     const agentType = stdin.agent_type;
+
+    // SessionEnd has a 1.5 s budget that a hook's own timeout does not raise,
+    // so it returns before any usage, git or session-state work. The one config
+    // read (for the denylist) creates nothing and costs about one file read.
+    if (event === 'SessionEnd') {
+        if (agentId === undefined && stdin.reason === 'clear' && !isProjectDenied(cwd, loadConfig())) {
+            recordClear({ pid: process.env.CLAUDE_PID, sessionId: stdin.session_id ?? '', at: Date.now() });
+        }
+        emitEmpty();
+        return;
+    }
     const key = stateKey(sessionId, agentId);
     const isMainThread = agentId === undefined;
 
@@ -147,9 +160,15 @@ async function main(): Promise<void> {
     if (isMainThread && event === 'SessionStart') {
         // After a compaction the summary is all Claude has; hand it this
         // session's checkpoint body instead of a pointer to run `resume`.
-        sessionStartBlock = isCompactStart
-            ? buildPostCompactContext(lookupRootFor(cwd), cfg.checkpoint_dir_name, sessionEntry.sessionStartedAt, sessionId, nowMs)
-            : buildSessionStartContext(lookupRootFor(cwd), cfg.checkpoint_dir_name);
+        // After /clear: the checkpoint the cleared session saved, as a directive
+        // to resume it; anything else (or nothing found) is the usual banner.
+        const cleared = event === 'SessionStart' && stdin.source === 'clear' && cfg.checkpoint.resume_after_clear
+            ? takeClear({ pid: process.env.CLAUDE_PID, now: nowMs })
+            : null;
+        sessionStartBlock = (cleared && buildClearContext(lookupRootFor(cwd), cfg.checkpoint_dir_name, cleared.sessionId, nowMs))
+            || (isCompactStart
+                ? buildPostCompactContext(lookupRootFor(cwd), cfg.checkpoint_dir_name, sessionEntry.sessionStartedAt, sessionId, nowMs)
+                : buildSessionStartContext(lookupRootFor(cwd), cfg.checkpoint_dir_name));
         // One-time channel onboarding. SessionStart, not Stop: Stop fires every
         // turn-end, so the question would repeat all session. Not on a compact
         // start either — that is the same session, mid-work.
@@ -288,7 +307,9 @@ async function main(): Promise<void> {
             // that actually fires the directive.
             ctxAutoSaveDirective = formatCtxAutoSaveDirective(snap, {
                 mainThread: isMainThread,
-                autoCompact: readAutoCompactEnabled(process.env.CLAUDE_PROJECT_DIR ?? cwd)
+                autoCompact: readAutoCompactEnabled(process.env.CLAUDE_PROJECT_DIR ?? cwd),
+                resumeMode: cfg.checkpoint.resume_mode,
+                resumeAfterClear: cfg.checkpoint.resume_after_clear
             });
             updateSession(key, nowMs, { ctxAutoSaveArmed: true });
         } else if (ctxReading && ctxReading.level !== 'warn' && ctxReading.level !== 'critical' && armed) {
@@ -837,7 +858,9 @@ function firstGoalLine(body: string): string | undefined {
     const goalMatch = /(^|\n)## Goal\s*\n([\s\S]*?)(?=\n## |\n*$)/.exec(body);
     if (!goalMatch) return undefined;
     const goal = (goalMatch[2] ?? '').trim();
-    return goal ? goal.split('\n')[0] : undefined;
+    const first = goal.split('\n')[0] ?? '';
+    // A very long goal must not push out the "run resume" line.
+    return first ? (first.length > 300 ? `${first.slice(0, 300 - 7)}[…cut]` : first) : undefined;
 }
 
 function ageLabel(createdAt: string): string {
@@ -845,6 +868,24 @@ function ageLabel(createdAt: string): string {
     if (Number.isNaN(created)) return '';
     const days = (Date.now() - created) / (24 * 60 * 60 * 1000);
     return `${days.toFixed(1)}d`;
+}
+
+/** After /clear: tell the fresh session to resume the checkpoint the cleared
+ *  session saved. '' when that session saved none (the caller falls back to the
+ *  usual banner); never another session's checkpoint. */
+export function buildClearContext(cwd: string, checkpointDirName: string, clearedSessionId: string, nowMs: number): string {
+    const mine = listActive(cwd, checkpointDirName)
+        .filter(c => typeof c.frontmatter.session_id === 'string' && c.frontmatter.session_id === clearedSessionId)
+        .sort((a, b) => Date.parse(b.frontmatter.created_at) - Date.parse(a.frontmatter.created_at))[0];
+    if (!mine) return '';
+    const lane = laneOf(mine.frontmatter);
+    const relPath = mine.path.startsWith(cwd) ? mine.path.slice(cwd.length + 1) : mine.path;
+    const lines = [
+        `🔁 This session was cleared after checkpoint "${lane}" was saved (${agoLabel(mine.frontmatter.created_at, nowMs)}, ${relPath}). Run \`pacekeeper-checkpoint resume ${lane} --session-id "$CLAUDE_CODE_SESSION_ID"\` now and continue from its "Next", unless the user's message asks for something else. Anything done after it was saved is not in it.`
+    ];
+    const handoffLines = formatHandoffLines(listHandoffs(cwd, checkpointDirName), checkpointDirName);
+    if (handoffLines.length > 0) lines.push('', ...handoffLines);
+    return lines.join('\n');
 }
 
 export function buildSessionStartContext(cwd: string, checkpointDirName: string): string {
@@ -933,10 +974,8 @@ export function buildPostCompactContext(
     const lines: string[] = [];
     if (ckpt) {
         const relPath = ckpt.path.startsWith(cwd) ? ckpt.path.slice(cwd.length + 1) : ckpt.path;
-        let body = ckpt.body;
-        if (body.length > bodyCap) {
-            body = `${body.slice(0, bodyCap)}\n\n[… truncated; full text in ${relPath}]`;
-        }
+        const view = budgetMarkdown(ckpt.body, bodyCap);
+        const body = view.shortened ? `${view.text}\n[shortened; full text in ${relPath}]` : view.text;
         lines.push(
             `🔁 Context was just compacted. The summary above is lossy; this is the checkpoint saved this session (lane ${laneOf(ckpt.frontmatter)}, ${agoLabel(ckpt.frontmatter.created_at, nowMs)}, ${relPath}):`,
             '',
@@ -1062,8 +1101,23 @@ function formatDispatchAdvisory(snap: Snapshot): string | null {
  * post-compaction SessionStart, and with auto-compaction off there is no
  * compaction to wait for — the session stops at the limit instead.
  */
-function formatCtxAutoSaveDirective(snap: Snapshot, opts: { mainThread: boolean; autoCompact: boolean }): string {
+export function formatCtxAutoSaveDirective(
+    snap: Snapshot,
+    opts: { mainThread: boolean; autoCompact: boolean; resumeMode?: 'compact' | 'clear'; resumeAfterClear?: boolean }
+): string {
     const status = formatStatusLine(snap);
+    if (opts.resumeMode === 'clear' && opts.mainThread && opts.autoCompact) {
+        const after = opts.resumeAfterClear
+            ? 'the fresh session is told to resume it'
+            : 'then they run /cc-pacekeeper:checkpoint resume in the fresh session';
+        return [
+            status,
+            '',
+            '🛑 Context window at critical — save now, do not ask: run /cc-pacekeeper:checkpoint save immediately.',
+            `Then finish only the step already in progress (start nothing new, dispatch no subagents), save again with what changed, and tell the user the checkpoint is ready and they can run /clear for a fresh session: ${after}.`,
+            'If the user keeps working instead, keep to small steps; Claude Code compacts at the limit as usual.'
+        ].join('\n');
+    }
     const tail = opts.autoCompact
         ? `, then continue on small steps until compaction runs.${opts.mainThread ? ' Do not start a new session for this: when Claude Code compacts, pacekeeper re-injects this checkpoint.' : ''}`
         : ', then start a fresh session from that checkpoint before the context limit — auto-compaction is off in this session, so the limit ends the session instead of compacting.';
