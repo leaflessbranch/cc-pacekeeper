@@ -55,4 +55,42 @@ describe('doctor', () => {
         expect(bad.find(c => c.name === 'transcript format')?.severity).toBe('fail');
         fs.rmSync(tmp, { recursive: true, force: true });
     });
+
+    test('auto-compact window: lists the saved windows it finds, names no model of its own, and says what a hook cannot see', async () => {
+        const keys = ['CLAUDE_CONFIG_DIR', 'CLAUDE_PROJECT_DIR', 'CLAUDE_CODE_AUTO_COMPACT_WINDOW', 'CLAUDE_AUTOCOMPACT_PCT_OVERRIDE', 'DISABLE_AUTO_COMPACT'];
+        const prev = Object.fromEntries(keys.map(k => [k, process.env[k]]));
+        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'doc-window-'));
+        const detail = async () => (await runDoctor({ network: false })).find(c => c.name === 'auto-compact window')!.detail;
+        try {
+            for (const k of keys) delete process.env[k];
+            process.env.CLAUDE_CONFIG_DIR = tmp;
+            process.env.CLAUDE_PROJECT_DIR = path.join(tmp, 'project');
+            const none = await detail();
+            expect(none).toContain('no window saved');
+            expect(none).toContain('--autocompact');
+            expect(none).not.toContain('claude-opus-5-5');
+
+            fs.writeFileSync(path.join(tmp, 'settings.json'), JSON.stringify({ autoCompactWindow: 300000, modelSettings: { 'claude-fable-5-2': { autoCompactWindow: 1000000 } } }));
+            fs.mkdirSync(path.join(tmp, 'project', '.claude'), { recursive: true });
+            fs.writeFileSync(path.join(tmp, 'project', '.claude', 'settings.json'), JSON.stringify({ modelSettings: { 'claude-sonnet-5-5': { autoCompactWindow: 'auto' } } }));
+            const saved = await detail();
+            expect(saved).toContain('claude-fable-5-2=1000000');
+            expect(saved).toContain('all models=300000');
+            expect(saved).toContain('claude-sonnet-5-5=auto');
+            expect(saved.indexOf('claude-sonnet-5-5')).toBeLessThan(saved.indexOf('claude-fable-5-2'));   // project before user
+
+            process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = '500k';
+            process.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE = '80';
+            const env = await detail();
+            expect(env).toContain('CLAUDE_CODE_AUTO_COMPACT_WINDOW=500k');
+            expect(env).not.toContain('claude-fable-5-2');
+            expect(env).toContain('CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=80');
+        } finally {
+            for (const k of keys) {
+                if (prev[k] === undefined) delete process.env[k];
+                else process.env[k] = prev[k];
+            }
+            fs.rmSync(tmp, { recursive: true, force: true });
+        }
+    });
 });

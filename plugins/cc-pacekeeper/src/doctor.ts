@@ -2,7 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { configDir, configFile, configValidationIssues, loadConfig } from './config';
 import { crashLogFile, readCrashLog } from './crash-log';
-import { autoCompactWindow, readContextTokens, readMostRecentModel } from './ctx-tokens';
+import { autoCompactWindow, parsePctOverride, readAutoCompactEnabled, readContextTokens, readMostRecentModel, windowSettingsByScope } from './ctx-tokens';
 import { MODEL_INFO_CACHE_FILE, resolveModelInfoAuth } from './model-info';
 import { idleCompactionEnabled, keepaliveUseless, mainCacheTtl, readPromptCacheTtlSetting } from './cache-ttl';
 import { listWaiters } from './idle-wait';
@@ -93,13 +93,27 @@ export async function runDoctor(opts: { network?: boolean; transcript?: string }
         : { name: 'context window override', severity: 'ok', detail: 'none — per-model windows from the API apply' });
 
     // 5b. Auto-compact window: the ctx% denominator follows Claude Code's own
-    // compaction point, so an override here moves where "100%" sits.
+    // compaction point, so whatever sets the window moves where "100%" sits.
     {
-        const probe = autoCompactWindow(1_000_000);
-        const cannotDetect = ' On Claude Code 2.1.345+ the hooks report the real window (no 1M entitlement, Bedrock/Vertex at 200K) and pacekeeper uses it; on older versions set context_window_size in the plugin config or CLAUDE_CODE_DISABLE_1M_CONTEXT=1 if a 1M-capable model actually runs at 200K.';
-        checks.push(probe.source === 'model-default'
-            ? { name: 'auto-compact window', severity: 'ok', detail: `no override — 1M-window models compact at ~967K tokens, others at their full window; ctx% is relative to that.${cannotDetect}` }
-            : { name: 'auto-compact window', severity: 'ok', detail: `${probe.tokens} tokens from ${probe.source === 'env' ? 'CLAUDE_CODE_AUTO_COMPACT_WINDOW' : 'settings.json autoCompactWindow'}, capped at the model's own window — ctx% is relative to the smaller of the two. Only the user-scope settings.json is read; a project or managed autoCompactWindow is not.${cannotDetect}` });
+        const parts: string[] = [];
+        if (autoCompactWindow(1_000_000, process.env, null).source === 'env') {
+            parts.push(`CLAUDE_CODE_AUTO_COMPACT_WINDOW=${process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW} sets the window for every session; the settings files are not consulted.`);
+        } else {
+            const saved = windowSettingsByScope(process.env.CLAUDE_PROJECT_DIR ?? process.cwd()).map(s =>
+                `${s.file}: ${[...[...s.perModel].map(([id, w]) => `${id}=${w}`), ...(s.topLevel !== null ? [`all models=${s.topLevel}`] : [])].join(', ')}`);
+            parts.push(saved.length > 0
+                ? `saved windows, highest precedence first: ${saved.join('; ')}. For a model, the first file that names it or sets a size for all models decides.`
+                : 'no window saved in the project-local, project or user settings.json.');
+            parts.push(readAutoCompactEnabled()
+                ? 'Without one: current native-1M models (Fable, Sonnet 5+, Haiku 5.5, Opus 4.7+) default to a 400K window on Claude Code 2.1.334+, and a session seen past 400K without compacting is treated as 1M until it compacts; other 1M windows are 1M, other models their full window.'
+                : 'Auto-compaction is off, so a session runs to its limit: 1M windows count to ~967K, other models to their full window.');
+        }
+        parts.push('Compaction runs about 33K below the window (documented for 400K and 1M, assumed for other sizes), and ctx% reads 100% there.');
+        const pct = parsePctOverride(process.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE);
+        if (pct !== null) parts.push(`CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=${pct}: compaction at ${pct}% of the window when that is earlier, and native-1M models default to a 1M window.`);
+        parts.push('Not visible to a hook, so not followed: the --autocompact flag, managed and server-managed settings, a --settings file, a size saved only to your claude.ai account, and a window Claude Code raises for a large system prompt. To tell pacekeeper, set CLAUDE_CODE_AUTO_COMPACT_WINDOW.');
+        parts.push('On Claude Code 2.1.345+ the hooks report the real window (no 1M entitlement, Bedrock/Vertex at 200K) and pacekeeper uses it; on older versions set context_window_size in the plugin config or CLAUDE_CODE_DISABLE_1M_CONTEXT=1 if a 1M-capable model actually runs at 200K.');
+        checks.push({ name: 'auto-compact window', severity: 'ok', detail: parts.join(' ') });
     }
 
     // 6. Model-info cache.
