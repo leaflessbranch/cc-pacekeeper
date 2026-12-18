@@ -5,7 +5,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { DEFAULT_CONFIG } from '../config';
 import {
-    isKeepaliveWakeNotification, isValidSessionId, waiterCommand, waiterStep, WAITER_DESCRIPTION
+    isKeepaliveWakeNotification, isValidSessionId, latestActivityAt, waiterCommand, waiterStep, WAITER_DESCRIPTION
 } from '../idle-wait';
 import { KEEPALIVE_MARKER } from '../keepalive';
 
@@ -41,6 +41,13 @@ describe('waiterStep', () => {
     test('a waiter never outlives max_idle_hours, even without a session entry', () => {
         const nowMs = DEFAULT_CONFIG.keepalive.max_idle_hours * 3600_000 + MIN;
         expect(waiterStep({ ...base, nowMs, lastEventAt: undefined }).kind).toBe('done');
+    });
+
+    test('a long stretch of continuous activity never trips the lifetime cap', () => {
+        // Started 13h ago, the session active a minute ago: an exit now would
+        // wake a user who is working.
+        const nowMs = (DEFAULT_CONFIG.keepalive.max_idle_hours + 1) * 3600_000;
+        expect(waiterStep({ ...base, nowMs, lastEventAt: nowMs - MIN }).kind).toBe('wait');
     });
 });
 
@@ -87,9 +94,56 @@ describe('isKeepaliveWakeNotification', () => {
         expect(isKeepaliveWakeNotification(`${ours}\nplease also review the diff`)).toBe(false);
     });
 
+    describe('recognised from the waiter output when the description drifted', () => {
+        function withOutput(content: string, fn: (file: string) => void) {
+            const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pace-wake-'));
+            const file = path.join(dir, 'b1.output');
+            fs.writeFileSync(file, content);
+            try { fn(file); } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+        }
+        const noteWith = (file: string, summary: string) => note(summary).replace('/tmp/x/tasks/bknnqb0ue.output', file);
+
+        test('a reworded description still counts when the output is the waiter marker line', () => {
+            withOutput(`${KEEPALIVE_MARKER} session idle 30m\n`, file => {
+                expect(isKeepaliveWakeNotification(noteWith(file, 'Background command "Start keepalive idle waiter" completed (exit code 0)'))).toBe(true);
+            });
+        });
+
+        test('another command whose output merely mentions the marker is a real event', () => {
+            withOutput(`grep results:\n${KEEPALIVE_MARKER} session idle 30m\n`, file => {
+                expect(isKeepaliveWakeNotification(noteWith(file, 'Background command "grep" completed (exit code 0)'))).toBe(false);
+            });
+        });
+
+        test('a missing output file is a real event', () => {
+            expect(isKeepaliveWakeNotification(note('Background command "Start keepalive idle waiter" completed (exit code 0)'))).toBe(false);
+        });
+
+        test('a reworded notification batched with a user message is not swallowed', () => {
+            withOutput(`${KEEPALIVE_MARKER} session idle 30m\n`, file => {
+                expect(isKeepaliveWakeNotification(`${noteWith(file, 'Background command "waiter" completed')}\nalso, hi`)).toBe(false);
+            });
+        });
+    });
+
     test('a user prompt quoting the notification is not a wake', () => {
         expect(isKeepaliveWakeNotification(`look at this: ${note(`Background command "${WAITER_DESCRIPTION}" completed`)}`)).toBe(false);
         expect(isKeepaliveWakeNotification(undefined)).toBe(false);
+    });
+});
+
+describe('latestActivityAt', () => {
+    test('counts subagent activity, which hooks record under sid:agentId', () => {
+        const state = {
+            'sess-a': { lastEventAt: 100 },
+            'sess-a:agent-1': { lastEventAt: 500 },
+            'sess-ab': { lastEventAt: 900 }
+        };
+        expect(latestActivityAt(state, 'sess-a')).toBe(500);
+    });
+
+    test('undefined when the session has no entry yet', () => {
+        expect(latestActivityAt({ 'other': { lastEventAt: 5 } }, 'sess-a')).toBeUndefined();
     });
 });
 
