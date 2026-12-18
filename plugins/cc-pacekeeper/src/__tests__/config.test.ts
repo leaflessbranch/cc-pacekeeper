@@ -158,3 +158,33 @@ describe('isProjectDenied', () => {
         expect(isProjectDenied('/home/u/other', cfg)).toBe(false);
     });
 });
+
+describe('checkpoint resume keys', () => {
+    test('defaults', async () => {
+        const { DEFAULT_CONFIG } = await import('../config');
+        expect(DEFAULT_CONFIG.checkpoint.resume_budget_chars).toBe(25_000);
+        expect(DEFAULT_CONFIG.checkpoint.resume_mode).toBe('compact');
+        expect(DEFAULT_CONFIG.checkpoint.resume_after_clear).toBe(true);
+    });
+
+    test('a config written before these keys loads with their defaults', async () => {
+        const { configFile, loadConfig } = await import('../config');
+        const file = configFile();
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, JSON.stringify({ checkpoint: { stale_after_days: 7 } }));
+        const cfg = loadConfig();
+        expect(cfg.checkpoint.stale_after_days).toBe(7);
+        expect(cfg.checkpoint.resume_budget_chars).toBe(25_000);
+        expect(cfg.checkpoint.resume_mode).toBe('compact');
+        expect(cfg.checkpoint.resume_after_clear).toBe(true);
+    });
+
+    test('an invalid resume_mode is named by doctor', async () => {
+        const { configFile, configValidationIssues } = await import('../config');
+        const file = configFile();
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, JSON.stringify({ checkpoint: { resume_mode: 'sometimes' } }));
+        const issues = configValidationIssues();
+        expect(issues?.some(i => i.startsWith('checkpoint.resume_mode'))).toBe(true);
+    });
+});
