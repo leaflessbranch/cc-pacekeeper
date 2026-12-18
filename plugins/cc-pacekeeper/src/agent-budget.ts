@@ -201,10 +201,10 @@ export function formatSubagentContract(
     blockPctAtStart: number
 ): string {
     const pause = effectivePause(cfg, blockPctAtStart);
-    const status = formatStatusLine(snap);
+    // With no meter data the status line is bare ("[pacekeeper] "): leave it out.
+    const status = formatStatusLine(snap).trim() === '[pacekeeper]' ? [] : [formatStatusLine(snap), ''];
     return [
-        status,
-        '',
+        ...status,
         `[pacekeeper] Budget contract for this subagent (agent_id ${agentId}${agentType ? `, type ${agentType}` : ''}):`,
         `Pause at ${pause.toFixed(0)}% of the 5-hour block (spawned at ~${blockPctAtStart.toFixed(0)}%), or immediately if any meter reaches critical.`,
         `At that point: finish the current small step (do not start a new one), then write a handoff file via ` +

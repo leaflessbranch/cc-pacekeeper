@@ -62,6 +62,12 @@ function runTick(payload: Record<string, unknown>, extraEnv: Record<string, stri
     };
     // The developer's own auto-compact window override must not steer ctx% here.
     delete env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
+    delete env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE;
+    delete env.CLAUDE_PROJECT_DIR;
+    delete env.CLAUDE_CODE_REMOTE;
+    delete env.DISABLE_COMPACT;
+    // A test that wants it sets it through extraEnv; the developer's own must not leak in.
+    if (!('DISABLE_AUTO_COMPACT' in extraEnv)) delete env.DISABLE_AUTO_COMPACT;
     const res = spawnSync('bun', ['run', '--silent', TICK], {
         input: JSON.stringify({ cwd: path.join(HOME, 'proj'), ...payload }),
         env,
@@ -283,6 +289,11 @@ describe('subagent branches', () => {
         expect(entry?.blockPctAtStart).toBe(80);
     });
 
+    test('with no usage data the contract does not open with a bare status line', () => {
+        const out = runTick({ session_id: newSid(), hook_event_name: 'SubagentStart', agent_id: 'ag-n' });
+        expect(out).toContain('"additionalContext":"[pacekeeper] Budget contract');
+    });
+
     test('subagent PreToolUse gets the compact tick line with the baked pause point, no ctx', () => {
         writeUsage(45);
         const sid = newSid();
@@ -301,6 +312,60 @@ describe('subagent branches', () => {
         const out = runTick({ session_id: sid, hook_event_name: 'PreToolUse', tool_name: 'Read', agent_id: 'ag-u' });
         expect(out).toContain('PAUSED-BUDGET ag-u');
         expect(out).toContain('handoffs write ag-u');
+    });
+
+    // A subagent hook's transcript_path is the PARENT's: its context is not
+    // the subagent's, so it must neither pause the agent nor appear in its line.
+    describe('the parent transcript is not the subagent context', () => {
+        const bigParent = (): string => {
+            const p = path.join(HOME, 'parent.jsonl');
+            fs.writeFileSync(p, JSON.stringify({
+                type: 'assistant',
+                message: { model: 'claude-opus-5-5', usage: { input_tokens: 340_000 } }
+            }) + '\n');
+            return p;
+        };
+        const oneM = { context_window: { context_window_size: 1_000_000 } };
+
+        test('the main thread at 340K on a 1M model is critical (the premise)', () => {
+            writeUsage(20);
+            const out = runTick({ session_id: newSid(), hook_event_name: 'PreToolUse', tool_name: 'Read', transcript_path: bigParent(), ...oneM });
+            expect(out).toContain('Context window at critical');
+        });
+
+        test('a subagent PreToolUse is not paused by it and shows no ctx', () => {
+            writeUsage(20);
+            const sid = newSid();
+            const tp = bigParent();
+            runTick({ session_id: sid, hook_event_name: 'SubagentStart', agent_id: 'ag-p', transcript_path: tp, ...oneM });
+            const out = runTick({ session_id: sid, hook_event_name: 'PreToolUse', tool_name: 'Read', agent_id: 'ag-p', transcript_path: tp, ...oneM });
+            expect(out).not.toContain('PAUSED-BUDGET');
+            expect(out).toContain('5h 20%');
+            expect(out).not.toContain('ctx');
+        });
+
+        test('the SubagentStart contract does not carry the parent ctx', () => {
+            writeUsage(20);
+            const out = runTick({ session_id: newSid(), hook_event_name: 'SubagentStart', agent_id: 'ag-q', transcript_path: bigParent(), ...oneM });
+            expect(out).toContain('Budget contract');
+            expect(out).not.toContain('ctx');
+        });
+
+        test('the 5h and weekly meters still pause a subagent', () => {
+            const sid = newSid();
+            const tp = bigParent();
+            writeUsage(86);
+            runTick({ session_id: sid, hook_event_name: 'SubagentStart', agent_id: 'ag-r', transcript_path: tp, ...oneM });
+            expect(runTick({ session_id: sid, hook_event_name: 'PreToolUse', tool_name: 'Read', agent_id: 'ag-r', transcript_path: tp, ...oneM }))
+                .toContain('PAUSED-BUDGET ag-r');
+            fs.writeFileSync(path.join(HOME, '.cache', 'cc-pacekeeper', 'usage.json'), JSON.stringify({
+                sessionUsage: 10, sessionResetAt: new Date(Date.now() + 3 * 3600_000).toISOString(),
+                weeklyUsage: 99, weeklyResetAt: new Date(Date.now() + 2 * 86400_000).toISOString(), fetchedAt: Date.now()
+            }));
+            runTick({ session_id: sid, hook_event_name: 'SubagentStart', agent_id: 'ag-w', transcript_path: tp, ...oneM });
+            expect(runTick({ session_id: sid, hook_event_name: 'PreToolUse', tool_name: 'Read', agent_id: 'ag-w', transcript_path: tp, ...oneM }))
+                .toContain('PAUSED-BUDGET ag-w');
+        });
     });
 
     test('SubagentStop accumulates the burn delta into the main entry', () => {

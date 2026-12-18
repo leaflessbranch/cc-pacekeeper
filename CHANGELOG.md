@@ -6,6 +6,84 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.10.2]
+
+### Fixed
+
+- **Context meter follows Claude Code's 400K auto default.** Since Claude Code
+  2.1.334, sessions on current native-1M models (Fable, Sonnet 5 and later,
+  Haiku 5.5, Opus 4.7 and later) compact near 400K by default (about 367K), not
+  near 1M. ctx% was still measured against about 967K, so it read about 38%
+  when compaction was due and no context threshold fired. It is now measured
+  against about 367K for those models. A session seen past 400K tokens without
+  a compaction is on a larger window (the 400K default is still rolling out,
+  and resumed conversations past 400K, scheduled tasks and older Claude Code
+  versions run at 1M), so it switches to about 967K until its next compaction.
+  Behaviour change: such a session, with no size saved, gets the context
+  critical directive and one context auto-save early (at about 330K, 90% of
+  367K) before it switches; this can happen once per compaction cycle. The
+  tick that switches adds one line saying context passed 400K, ctx is now
+  measured against about 967K, and the earlier critical notice no longer
+  applies. Setting a window yourself avoids it: `/autocompact 1M` and
+  `CLAUDE_CODE_AUTO_COMPACT_WINDOW=1M` change where Claude Code itself
+  compacts (the env var applies to every model and overrides the command, the
+  flag and the settings), and pacekeeper then measures against it.
+- **An interrupted session no longer reads 0%.** On resume Claude Code writes
+  a `<synthetic>` "No response requested." assistant row with all-zero usage.
+  It was taken as the newest reading, so ctx showed 0% on a model that does not
+  exist, could re-fire the critical directive and clear the 400K memory. Such
+  rows are now skipped; the last real reading stands.
+- The window-switch note is held until a tick that is not a `Stop` (a Stop that
+  carries context re-opens the turn), and only says an earlier critical notice
+  no longer applies when one was sent.
+- A subagent contract with no usage data no longer starts with an empty
+  `[pacekeeper]` line.
+- **Subagents are no longer paused on the parent's context.** A subagent
+  hook's `transcript_path` is the parent's, so its context percentage was the
+  parent's: at 340K on a 1M model every subagent tool call said to return
+  `PAUSED-BUDGET`. Subagent ticks and the SubagentStart contract now carry no
+  context reading (their status line no longer shows `ctx`); the 5-hour and
+  weekly meters still pause them.
+- **Sizes saved by `/autocompact` are read.** Claude Code saves them per model
+  under `modelSettings`; they were ignored. They are now read from the
+  project-local, project and user settings files, in that order: the first file
+  that names the model or sets a size for all models decides, and in one file
+  the model's entry wins, `"auto"` included. Managed settings are not read.
+- **A saved or env window is measured where Claude Code compacts, about 33K
+  below it.** `/autocompact 1M` reads 100% at about 967K, not 1M. The 33K is
+  documented for 400K and 1M windows and seen live at 100K (compaction near
+  67K) and 200K (about 167K).
+- **Defaults under 1M.** Sonnet 4.6, Opus 4.6 (without extended context) and
+  native-1M models held at 200K (`CLAUDE_CODE_DISABLE_1M_CONTEXT=1`, or a
+  window the hook reports at 200K, which is assumed to behave the same) compact
+  33K early, so they are measured against about 167K. Every other model
+  compacts at its full window and is measured against that. With
+  auto-compaction off the full window is used.
+- `CLAUDE_CODE_AUTO_COMPACT_WINDOW` accepts `k`/`M` suffixes as Claude Code
+  does (`1M`, `500k`; `1M` used to be read as 100K), and a value that is not a
+  size is ignored instead of being read as the 100K minimum.
+- `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` is honoured: compaction at that percentage
+  of the window minus 20K when that is earlier (the 20K is inferred from live
+  runs, not documented), and a 1M default window on native-1M models, except in
+  a cloud session (`CLAUDE_CODE_REMOTE`), where it applies to the 400K default.
+  It has no effect on a model that compacts at its full limit.
+- **Auto-compaction off is detected the way Claude Code defines it.**
+  `autoCompactEnabled` is read from the project-local, project and user
+  settings (it was the user file only), and `DISABLE_AUTO_COMPACT` and
+  `DISABLE_COMPACT` take `1`, `true`, `yes` or `on` in any casing.
+- **`settings.local.json` is read at the repository root**, where Claude Code
+  keeps it since 2.1.211 (the main checkout's root in a linked worktree), as
+  well as in the starting directory. Found by looking for `.git`, without
+  running git.
+
+### Changed
+
+- `doctor` lists the saved auto-compact windows it finds, with their files and
+  the size that applies (clamped; model ids that can match, aliases such as `opus` hidden), and what a hook
+  cannot see (the `--autocompact` flag, managed and server-managed settings, a
+  `--settings` file). `CLAUDE_CODE_AUTO_COMPACT_WINDOW` changes where Claude
+  Code itself compacts, for every model, and pacekeeper follows it.
+
 ## [0.10.1]
 
 ### Changed
