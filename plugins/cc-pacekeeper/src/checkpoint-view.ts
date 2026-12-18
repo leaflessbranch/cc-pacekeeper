@@ -1,7 +1,7 @@
 export interface RenderResult { text: string; shortened: boolean; notShown: string[] }
 
 const ALWAYS_HEADINGS = [/^goal\b/i, /^next\b/i, /^in flight\b/i, /^in progress\b/i, /^live work\b/i, /^open questions?\b/i];
-const SOON_HEADINGS = [/^constraints?\b/i, /^decisions?\b/i, /^references?\b/i];
+const DECISION_HEADINGS = [/^constraints?\b/i, /^decisions?\b/i];
 const TAIL_HEADINGS = [/^status\b/i, /^done\b/i, /^progress\b/i, /^log\b/i];
 
 const CUT_MARK = ' […cut]';
@@ -39,10 +39,10 @@ function trimSection(text: string, cap: number): string {
 /**
  * Fit a markdown checkpoint into `budget` characters; `text.length <= budget`
  * always. A body that already fits is returned unchanged, byte for byte. A
- * longer one keeps Goal, Next, In flight and Open questions whole, then
- * Constraints, Decisions and References, then the other sections in their own
- * order while they fit; a Status, Done or log section that does not fit keeps
- * its newest (last) lines.
+ * longer one keeps Goal, Next, In flight and Open questions (each cut from its
+ * end only when they alone exceed the budget), then Constraints and Decisions,
+ * then the newest Status, Done or log lines, then the other sections; a section
+ * that does not fit keeps its start.
  */
 export function budgetMarkdown(body: string, budget: number): RenderResult {
     if (body.length <= budget) return { text: body, shortened: false, notShown: [] };
@@ -78,13 +78,17 @@ export function budgetMarkdown(body: string, budget: number): RenderResult {
             notShown.push(`the end of ${head(sections[i]!) || 'the opening text'}`);
         }
     }
-    const order = [
-        ...sections.map((s, i) => ({ s, i })).filter(x => x.s.heading !== '' && matches(x.s, SOON_HEADINGS)),
-        ...sections.map((s, i) => ({ s, i })).filter(x => x.s.heading !== '' && !matches(x.s, ALWAYS_HEADINGS) && !matches(x.s, SOON_HEADINGS))
-    ];
+    // After the core sections: Constraints and Decisions, then the newest
+    // Status/Done/log lines, then the rest. Each takes what is left of the
+    // budget: whole when it fits, else its start (Status: its newest lines).
+    const rank = (s: { heading: string }) => matches(s, DECISION_HEADINGS) ? 0 : matches(s, TAIL_HEADINGS) ? 1 : 2;
+    const order = sections.map((s, i) => ({ s, i }))
+        .filter(x => x.s.heading !== '' && !matches(x.s, ALWAYS_HEADINGS))
+        .sort((a, b) => rank(a.s) - rank(b.s) || a.i - b.i);
     for (const { s, i } of order) {
         if (tryAdd(i, s.text)) continue;
-        if (matches(s, TAIL_HEADINGS)) {
+        const room = budget - footerRoom - used;
+        if (rank(s) === 1) {
             const lines = s.text.split('\n');
             const keep: string[] = [];
             let size = lines[0]!.length + 60;
@@ -105,6 +109,12 @@ export function budgetMarkdown(body: string, budget: number): RenderResult {
                 notShown.push(`the start of ${head(s)}`);
                 continue;
             }
+        } else if (room >= 150) {
+            const t = trimSection(s.text, room - 1);
+            pick.set(i, t);
+            used += t.length + 1;
+            notShown.push(`the end of ${head(s)}`);
+            continue;
         }
         notShown.push(head(s));
     }

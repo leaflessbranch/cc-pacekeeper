@@ -108,6 +108,61 @@ describe('budgetMarkdown', () => {
         });
     });
 
+    describe('the budget is used, not only respected', () => {
+        const rows = (tag: string, n: number): string => Array.from({ length: n }, (_, i) => `- ${tag} ${i} ${'x'.repeat(60)}`).join('\n');
+
+        for (const heading of ['Constraints', 'Decisions', 'References', 'Notes']) {
+            for (const budget of [8_000, 25_000]) {
+                test(`a 40K ${heading} section keeps its start and fills the view at ${budget}`, () => {
+                    const body = `## Goal\nG\n\n## Next\nN\n\n## ${heading}\n${rows(heading, 600)}\n`;
+                    const r = budgetMarkdown(body, budget);
+                    expect(r.text.length).toBeLessThanOrEqual(budget);
+                    expect(r.text.length).toBeGreaterThan(budget * 0.85);
+                    expect(r.text).toContain(`- ${heading} 0 `);
+                    expect(r.notShown).toContain(`the end of ${heading}`);
+                });
+            }
+        }
+
+        test('after the core sections the order is Constraints, Decisions, newest Status lines, then the rest', () => {
+            const body = `## Goal\nG\n\n## Status\n${rows('status', 300)}\n\n## Notes\n${rows('notes', 300)}\n\n## Decisions\n${rows('dec', 40)}\n\n## Constraints\n${rows('con', 10)}\n\n## Next\nN\n`;
+            const r = budgetMarkdown(body, 8_000);
+            expect(r.text).toContain(rows('con', 10));
+            expect(r.text).toContain(rows('dec', 40).split('\n').slice(0, 20).join('\n'));
+            expect(r.text).toContain('- status 299 ');
+            expect(r.text).not.toContain('- notes 0 ');
+            expect(r.text.length).toBeGreaterThan(8_000 * 0.85);
+        });
+
+        test('a section that cannot get even a few lines is named as not shown', () => {
+            const body = `## Goal\n${rows('goal', 125)}\n\n## Decisions\n${rows('dec', 100)}\n`;
+            const r = budgetMarkdown(body, 8_000);
+            expect(r.text.length).toBeLessThanOrEqual(8_000);
+            expect(r.notShown).toContain('Decisions');
+            expect(r.text).toContain('Not shown to keep this view short: ');
+            expect(r.text).toContain('Decisions');
+        });
+
+        test('property: when the body is larger than the budget the view fills most of it', () => {
+            let seed = 777;
+            const rnd = (n: number): number => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % n; };
+            const headings = ['Goal', 'Constraints', 'Status', 'In flight', 'Next', 'Decisions', 'Open questions', 'References', 'Done', 'Notes'];
+            for (let k = 0; k < 300; k++) {
+                const parts: string[] = [];
+                for (const h of headings) {
+                    if (rnd(3) === 0) continue;
+                    parts.push(`## ${h}\n${Array.from({ length: 1 + rnd(150) }, (_, i) => `line ${i} ${'y'.repeat(rnd(100))}`).join('\n')}\n`);
+                }
+                const body = parts.join('\n');
+                const budget = 3_000 + rnd(25_000);
+                if (body.length <= budget * 1.1) continue;
+                const r = budgetMarkdown(body, budget);
+                expect(r.text.length).toBeLessThanOrEqual(budget);
+                expect(r.text.length).toBeGreaterThan(budget * 0.7);
+            }
+        });
+    });
+
     test('property: 500 random bodies are within budget, and identical when they fit', () => {
         let seed = 12345;
         const rnd = (n: number): number => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % n; };
