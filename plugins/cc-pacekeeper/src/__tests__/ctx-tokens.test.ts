@@ -5,7 +5,7 @@ import * as path from 'path';
 
 import {
     AUTO_400K_COMPACT_TOKENS, autoCompactWindow, canonicalModelId, contextPercent, exceeds400kAuto,
-    isNative1MModel, ONE_M_AUTOCOMPACT_TOKENS, parseWindowEnv, parseWindowSetting,
+    isNative1MModel, ONE_M_AUTOCOMPACT_TOKENS, parsePctOverride, parseWindowEnv, parseWindowSetting,
     readAutoCompactEnabled, readContextTokens, readMostRecentModel, readWindowSetting,
     resolveAutoCompactWindow, resolveUsableContextWindow, windowSettingsByScope
 } from '../ctx-tokens';
@@ -301,6 +301,27 @@ describe('autoCompactWindow', () => {
             .toEqual({ tokens: 67_000, source: 'env' });
         expect(parseWindowEnv('0.5M')).toBe(500_000);
         expect(parseWindowEnv(' 1m ')).toBe(1_000_000);
+    });
+
+    // Docs, env-vars: a percentage (1-100) of the window; "higher ones stop at
+    // its default threshold"; on native-1M models "it makes the default window 1M".
+    test('CLAUDE_AUTOCOMPACT_PCT_OVERRIDE moves the point earlier and makes the native-1M default 1M', () => {
+        const pct = (n: string) => ({ CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: n });
+        expect(autoCompactWindow(1_000_000, pct('50'), null, { model: 'claude-opus-5-5' }))
+            .toEqual({ tokens: 500_000, source: 'model-default' });
+        expect(autoCompactWindow(1_000_000, pct('99'), null, { model: 'claude-opus-5-5' }))
+            .toEqual({ tokens: 967_000, source: 'model-default' });
+        expect(autoCompactWindow(1_000_000, pct('50'), 400_000, { model: 'claude-opus-5-5' }))
+            .toEqual({ tokens: 200_000, source: 'settings' });
+        expect(autoCompactWindow(200_000, pct('80'), null)).toEqual({ tokens: 160_000, source: 'model-default' });
+        // not a percentage, or auto-compaction off: no effect
+        expect(autoCompactWindow(1_000_000, pct('0'), null, { model: 'claude-opus-5-5' }).source).toBe('auto-400k');
+        expect(autoCompactWindow(1_000_000, pct('150'), null, { model: 'claude-opus-5-5' }).source).toBe('auto-400k');
+        expect(autoCompactWindow(1_000_000, pct('50'), null, { model: 'claude-opus-5-5', autoCompact: false }))
+            .toEqual({ tokens: 967_000, source: 'model-default' });
+        expect(parsePctOverride('85')).toBe(85);
+        expect(parsePctOverride('abc')).toBeNull();
+        expect(parsePctOverride(undefined)).toBeNull();
     });
 
     test('env and settings values clamp to [100K, 1M] before the window cap', () => {

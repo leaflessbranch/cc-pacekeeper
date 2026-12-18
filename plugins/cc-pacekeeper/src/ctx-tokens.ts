@@ -148,9 +148,19 @@ export const AUTO_400K_COMPACT_TOKENS = 367_000;
  *  sizes, so the same reserve is ASSUMED for every window set explicitly. */
 export const AUTOCOMPACT_RESERVE_TOKENS = 33_000;
 
-/** Where compaction runs for a window: the reserve below it. */
-function compactionPoint(window: number): number {
-    return window - AUTOCOMPACT_RESERVE_TOKENS;
+/** Where compaction runs for a window: the reserve below it, or earlier when
+ *  CLAUDE_AUTOCOMPACT_PCT_OVERRIDE asks ("lower values compact earlier in
+ *  that window, and higher ones stop at its default threshold"; env-vars). */
+function compactionPoint(window: number, pct: number | null, reserve = AUTOCOMPACT_RESERVE_TOKENS): number {
+    const point = window - reserve;
+    return pct === null ? point : Math.min(point, Math.round(window * pct / 100));
+}
+
+/** CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: a percentage from 1 to 100, else null. */
+export function parsePctOverride(raw: unknown): number | null {
+    if (typeof raw !== 'string' || !/^\s*\d+(?:\.\d+)?\s*$/.test(raw)) return null;
+    const n = Number.parseFloat(raw);
+    return n >= 1 && n <= 100 ? n : null;
 }
 
 /** A session seen above this many tokens without compacting is not on a 400K
@@ -355,7 +365,8 @@ export interface AutoCompactOpts {
  * `auto` is the model default: ~367K on a current native-1M model (400K
  * window, Claude Code 2.1.334+), unless this session has already run past
  * 400K without compacting (`raised`), or auto-compaction is off; ~967K for
- * any other 1M window; the full window otherwise.
+ * any other 1M window or when CLAUDE_AUTOCOMPACT_PCT_OVERRIDE is set (it
+ * "makes the default window 1M"); the full window otherwise.
  *
  * Historical note: until 0.10 the denominator was 0.8 × window (ccstatusline's
  * "usable" ratio). On 1M models that reported ~95% at a real 760K, ~200K short
@@ -368,21 +379,22 @@ export function autoCompactWindow(
     settingsWindow?: number | 'auto' | null,
     opts: AutoCompactOpts = {}
 ): { tokens: number; source: AutoCompactSource } {
+    const autoCompact = opts.autoCompact ?? true;
+    const pct = autoCompact ? parsePctOverride(env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE) : null;
     const explicit = (window: number, source: AutoCompactSource) =>
-        ({ tokens: compactionPoint(Math.min(clampAutoCompact(window), maxTokens)), source });
+        ({ tokens: compactionPoint(Math.min(clampAutoCompact(window), maxTokens), pct), source });
     const fromEnv = parseWindowEnv(env.CLAUDE_CODE_AUTO_COMPACT_WINDOW);
     if (fromEnv !== null) return explicit(fromEnv, 'env');
     const fromSettings = settingsWindow !== undefined ? settingsWindow : readWindowSetting(opts.model, opts.projectDir)?.window ?? null;
     if (typeof fromSettings === 'number') return explicit(fromSettings, 'settings');
     if (maxTokens >= 1_000_000) {
-        if ((opts.autoCompact ?? true) && isNative1MModel(opts.model)) {
-            return opts.raised
-                ? { tokens: ONE_M_AUTOCOMPACT_TOKENS, source: 'auto-raised' }
-                : { tokens: AUTO_400K_COMPACT_TOKENS, source: 'auto-400k' };
-        }
-        return { tokens: ONE_M_AUTOCOMPACT_TOKENS, source: 'model-default' };
+        const auto400k = autoCompact && pct === null && isNative1MModel(opts.model);
+        if (auto400k && !opts.raised) return { tokens: AUTO_400K_COMPACT_TOKENS, source: 'auto-400k' };
+        return { tokens: compactionPoint(1_000_000, pct), source: auto400k ? 'auto-raised' : 'model-default' };
     }
-    return { tokens: maxTokens, source: 'model-default' };
+    // The docs give no compaction point for other windows ("compacts when the
+    // conversation reaches the model's context limit"): the full window.
+    return { tokens: compactionPoint(maxTokens, pct, 0), source: 'model-default' };
 }
 
 /**
