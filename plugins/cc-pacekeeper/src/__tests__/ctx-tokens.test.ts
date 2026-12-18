@@ -284,8 +284,12 @@ describe('autoCompactWindow', () => {
             .toEqual({ tokens: 200_000, source: 'env' });
     });
 
-    test('an unparseable env value is ignored', () => {
-        expect(autoCompactWindow(1_000_000, { CLAUDE_CODE_AUTO_COMPACT_WINDOW: 'lots' }, null).source).toBe('model-default');
+    // Docs, model-config § Values and warnings: an unusable value is ignored.
+    test('an env value that is not a size is ignored', () => {
+        for (const raw of ['lots', '200kb', '1,000,000', '1e6', '0', '']) {
+            expect(parseWindowEnv(raw)).toBeNull();
+            expect(autoCompactWindow(1_000_000, { CLAUDE_CODE_AUTO_COMPACT_WINDOW: raw }, null).source).toBe('model-default');
+        }
     });
 
     // Since Claude Code 2.1.304 the env var takes k/M suffixes, while a plain
@@ -299,7 +303,7 @@ describe('autoCompactWindow', () => {
         expect(autoCompactWindow(1_000_000, { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '200' }, null))
             .toEqual({ tokens: 100_000, source: 'env' });
         expect(parseWindowEnv('0.5M')).toBe(500_000);
-        expect(parseWindowEnv('lots')).toBeNull();
+        expect(parseWindowEnv(' 1m ')).toBe(1_000_000);
     });
 
     test('env and settings values clamp to [100K, 1M] before the window cap', () => {

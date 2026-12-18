@@ -161,19 +161,17 @@ function clampAutoCompact(tokens: number): number {
  * Parse CLAUDE_CODE_AUTO_COMPACT_WINDOW (docs, model-config § Values and
  * warnings): a plain number is that many tokens (`200` means 200 tokens, then
  * the 100K minimum), and since Claude Code 2.1.304 a `k` or `M` suffix means
- * thousands or millions (`500k`, `1M`). Deliberately not parseWindowSetting,
- * whose bare 100..1000 means thousands: the env var does not.
+ * thousands or millions (`500k`, `1M`). Anything else "isn't a usable size"
+ * and is ignored, so the next source applies; `0` is treated the same way
+ * (the docs do not say). Deliberately not parseWindowSetting, whose bare
+ * 100..1000 means thousands: the env var does not.
  */
 export function parseWindowEnv(raw: unknown): number | null {
     if (typeof raw !== 'string') return null;
     const m = /^\s*(\d+(?:\.\d+)?)\s*([kKmM])?\s*$/.exec(raw);
-    if (!m) {
-        // Legacy leniency: a leading integer still counts as tokens.
-        const n = Number.parseInt(raw, 10);
-        return Number.isFinite(n) ? n : null;
-    }
+    if (!m) return null;
     const n = Number.parseFloat(m[1]!);
-    if (!Number.isFinite(n)) return null;
+    if (!Number.isFinite(n) || n <= 0) return null;
     const unit = m[2]?.toLowerCase();
     if (unit === 'm') return Math.round(n * 1_000_000);
     if (unit === 'k') return Math.round(n * 1_000);
