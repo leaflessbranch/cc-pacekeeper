@@ -93,8 +93,9 @@ async function main(): Promise<void> {
     // SessionEnd has a 1.5 s budget that a hook's own timeout does not raise,
     // so it returns before any config, usage, git or session-state work.
     if (event === 'SessionEnd') {
-        if (agentId === undefined && stdin.reason === 'clear') {
-            recordClear({ pid: process.env.CLAUDE_PID, cwd, sessionId, at: Date.now() });
+        // loadConfig only reads: it creates nothing and costs about one file read.
+        if (agentId === undefined && stdin.reason === 'clear' && !isProjectDenied(cwd, loadConfig())) {
+            recordClear({ pid: process.env.CLAUDE_PID, sessionId: stdin.session_id ?? '', at: Date.now() });
         }
         emitEmpty();
         return;
@@ -162,7 +163,7 @@ async function main(): Promise<void> {
         // After /clear: the checkpoint the cleared session saved, as a directive
         // to resume it; anything else (or nothing found) is the usual banner.
         const cleared = event === 'SessionStart' && stdin.source === 'clear' && cfg.checkpoint.resume_after_clear
-            ? takeClear({ pid: process.env.CLAUDE_PID, cwd, now: nowMs })
+            ? takeClear({ pid: process.env.CLAUDE_PID, now: nowMs })
             : null;
         sessionStartBlock = (cleared && buildClearContext(lookupRootFor(cwd), cfg.checkpoint_dir_name, cleared.sessionId, nowMs))
             || (isCompactStart
@@ -878,7 +879,7 @@ export function buildClearContext(cwd: string, checkpointDirName: string, cleare
     const lane = laneOf(mine.frontmatter);
     const relPath = mine.path.startsWith(cwd) ? mine.path.slice(cwd.length + 1) : mine.path;
     const lines = [
-        `🔁 This session was cleared after checkpoint "${lane}" was saved (${agoLabel(mine.frontmatter.created_at, nowMs)}, ${relPath}). Run \`pacekeeper-checkpoint resume ${lane} --session-id "$CLAUDE_CODE_SESSION_ID"\` now and continue from its "Next", unless the user's message asks for something else.`
+        `🔁 This session was cleared after checkpoint "${lane}" was saved (${agoLabel(mine.frontmatter.created_at, nowMs)}, ${relPath}). Run \`pacekeeper-checkpoint resume ${lane} --session-id "$CLAUDE_CODE_SESSION_ID"\` now and continue from its "Next", unless the user's message asks for something else. Anything done after it was saved is not in it.`
     ];
     const handoffLines = formatHandoffLines(listHandoffs(cwd, checkpointDirName), checkpointDirName);
     if (handoffLines.length > 0) lines.push('', ...handoffLines);

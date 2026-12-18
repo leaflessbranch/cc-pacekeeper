@@ -6,9 +6,10 @@ import { stateDir } from './state';
 /**
  * `SessionStart(source: clear)` names no previous session, so the cleared
  * session leaves a note in `SessionEnd(reason: clear)` and the next start of
- * the same Claude Code process (CLAUDE_PID, else the same cwd) takes it.
+ * the same Claude Code process (CLAUDE_PID) takes it. Without a pid there is no
+ * hand-off: two sessions clearing in one project could swap checkpoints.
  */
-export interface ClearRecord { pid?: string; cwd: string; sessionId: string; at: number }
+export interface ClearRecord { pid?: string; sessionId: string; at: number }
 
 const FILE = 'clear-handoff.json';
 const KEEP = 20;
@@ -22,7 +23,7 @@ function readAll(): ClearRecord[] {
     try {
         const raw = JSON.parse(fs.readFileSync(file(), 'utf8')) as unknown;
         if (!Array.isArray(raw)) return [];
-        return raw.filter((r): r is ClearRecord => !!r && typeof r.cwd === 'string' && typeof r.sessionId === 'string' && typeof r.at === 'number');
+        return raw.filter((r): r is ClearRecord => !!r && typeof r.sessionId === 'string' && typeof r.at === 'number');
     } catch {
         return [];
     }
@@ -36,19 +37,20 @@ function writeAll(records: ClearRecord[]): void {
 }
 
 export function recordClear(rec: ClearRecord): void {
+    if (!rec.pid || !rec.sessionId) return;
     try {
         writeAll([...readAll(), rec].slice(-KEEP));
     } catch { /* hooks never throw */ }
 }
 
-export function takeClear(q: { pid?: string; cwd: string; now: number }): ClearRecord | null {
+export function takeClear(q: { pid?: string; now: number }): ClearRecord | null {
+    if (!q.pid) return null;
     try {
         const all = readAll();
         let hit = -1;
         all.forEach((r, i) => {
             if (q.now - r.at > MAX_AGE_MS) return;
-            const same = r.pid && q.pid ? r.pid === q.pid : r.cwd === q.cwd;
-            if (same && (hit < 0 || r.at >= all[hit]!.at)) hit = i;
+            if (r.pid === q.pid && (hit < 0 || r.at >= all[hit]!.at)) hit = i;
         });
         if (hit < 0) return null;
         const found = all[hit]!;

@@ -50,16 +50,17 @@ describe('emitAdditionalContext', () => {
         return JSON.parse(chunks.join('')).hookSpecificOutput.additionalContext as string;
     }
 
-    test('text over 9,500 characters is cut at a line break and marked', () => {
+    test('text over the limit is cut at a line break and marked, within the limit', () => {
         const ctx = emitted('x\n'.repeat(8000));
-        expect(ctx.length).toBeLessThanOrEqual(9_500);
+        expect(ctx.length).toBeLessThanOrEqual(9_950);
+        expect(ctx.length).toBeGreaterThan(9_800);
         expect(ctx.endsWith('[pacekeeper: cut to fit the 10,000-character hook limit]')).toBe(true);
         expect(ctx).toContain('x\n[pacekeeper: cut');
     });
 
     test('one long line with no line break keeps its start, cut at a space', () => {
         const ctx = emitted('START ' + 'wordy '.repeat(5000));
-        expect(ctx.length).toBeLessThanOrEqual(9_500);
+        expect(ctx.length).toBeLessThanOrEqual(9_950);
         expect(ctx.startsWith('START wordy')).toBe(true);
         expect(ctx.endsWith('[pacekeeper: cut to fit the 10,000-character hook limit]')).toBe(true);
         expect(ctx).toContain('wordy\n[pacekeeper');
@@ -72,12 +73,16 @@ describe('emitAdditionalContext', () => {
 
     test('text with no break at all is cut hard', () => {
         const ctx = emitted('z'.repeat(20_000));
-        expect(ctx.length).toBeLessThanOrEqual(9_500);
+        expect(ctx.length).toBeLessThanOrEqual(9_950);
         expect(ctx.startsWith('zzzz')).toBe(true);
     });
 
-    test('shorter text is written unchanged', () => {
-        const text = 'y'.repeat(9_000);
-        expect(emitted(text)).toBe(text);
+    test('text up to 9,950 characters, which fits the limit, is written unchanged', () => {
+        for (const n of [9_000, 9_501, 9_950]) {
+            const text = 'y'.repeat(n);
+            expect(emitted(text)).toBe(text);
+        }
+        expect(emitted('y'.repeat(9_951)).length).toBeLessThanOrEqual(9_950);
+        expect(emitted('y'.repeat(9_951))).toContain('[pacekeeper: cut');
     });
 });

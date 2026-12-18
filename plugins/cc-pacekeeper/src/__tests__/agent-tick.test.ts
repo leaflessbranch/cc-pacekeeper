@@ -726,7 +726,9 @@ describe('after /clear', () => {
         ['a checkpoint with a blank session_id line', () => end(), '', PID, undefined],
         ['resume_after_clear false', () => end(), 'old-sid', PID, { checkpoint: { resume_after_clear: false } }],
         ['a SessionEnd that carries agent_id', () => end({ agent_id: 'sub-1' }), 'old-sid', PID, undefined],
-        ['a different CLAUDE_PID on the start', () => end(), 'old-sid', { CLAUDE_PID: '9999' }, undefined]
+        ['a different CLAUDE_PID on the start', () => end(), 'old-sid', { CLAUDE_PID: '9999' }, undefined],
+        ['no CLAUDE_PID at all (same project)', () => end({}, {}), 'old-sid', {}, undefined],
+        ['a SessionEnd without a session id', () => runTick({ hook_event_name: 'SessionEnd', reason: 'clear' }, PID), '', PID, undefined]
     ] as const)('the usual banner: %s', (_label, before, ckptSid, startEnv, config) => {
         writeUsage(40);
         if (config) {
@@ -739,6 +741,31 @@ describe('after /clear', () => {
         expect(ctx).toContain('Active checkpoint found');
         expect(ctx).not.toContain('This session was cleared');
         expect(ctx).not.toContain('SECRET-NEXT-STEP');
+    });
+
+    test('nothing is recorded for a project on the denylist', () => {
+        fs.mkdirSync(path.join(HOME, '.config', 'cc-pacekeeper'), { recursive: true });
+        fs.writeFileSync(path.join(HOME, '.config', 'cc-pacekeeper', 'config.json'), JSON.stringify({ project_denylist: [PROJ()] }));
+        expect(end()).toBe('{}');
+        expect(fs.existsSync(path.join(HOME, '.cache', 'cc-pacekeeper', 'clear-handoff.json'))).toBe(false);
+    });
+
+    test('only source "clear" takes the record; other starts leave it for the real clear', () => {
+        writeUsage(40);
+        saveLane('work', 'old-sid');
+        end();
+        for (const source of ['startup', 'resume', 'compact']) {
+            const out = runTick({ session_id: newSid(), hook_event_name: 'SessionStart', source }, PID);
+            expect(out).not.toContain('This session was cleared');
+        }
+        expect(start()).toContain('This session was cleared after checkpoint "work"');
+    });
+
+    test('the directive says work done after the save is not in the checkpoint', () => {
+        writeUsage(40);
+        saveLane('work', 'old-sid');
+        end();
+        expect(start()).toContain('Anything done after it was saved is not in it.');
     });
 
     test('a SessionEnd tick returns before any config or session-state work', () => {

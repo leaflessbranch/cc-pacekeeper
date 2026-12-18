@@ -76,12 +76,16 @@ export function emitAdditionalContext(eventName: string, text: string): void {
         return;
     }
     // Claude Code turns anything over 10,000 characters into a file path and a
-    // preview; this guard is the last resort, the builders keep their own budgets.
-    if (text.length > 9500) {
+    // preview; this guard is the last resort, the builders keep their own
+    // budgets. Only text that would exceed the limit (less a small margin) is cut.
+    const NOTE = '\n[pacekeeper: cut to fit the 10,000-character hook limit]';
+    const MAX = 9_950;
+    if (text.length > MAX) {
+        const room = MAX - NOTE.length;
         // A line break near the limit, else a space, else a hard cut: one long line must not lose its text.
-        let cut = text.lastIndexOf('\n', 9300);
-        if (cut < 8000) cut = text.lastIndexOf(' ', 9300);
-        text = `${text.slice(0, cut >= 8000 ? cut : 9300)}\n[pacekeeper: cut to fit the 10,000-character hook limit]`;
+        let cut = text.lastIndexOf('\n', room);
+        if (cut < room - 1500) cut = text.lastIndexOf(' ', room);
+        text = text.slice(0, cut >= room - 1500 ? cut : room) + NOTE;
     }
     process.stdout.write(JSON.stringify({
         hookSpecificOutput: {
