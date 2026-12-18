@@ -561,3 +561,17 @@ describe('peek: the printed body respects resume_budget_chars', () => {
         expect(out2).toContain('Not shown to keep this view short');
     });
 });
+
+describe('resume: the File line names where the file is now', () => {
+    test('the printed path exists and is the archived one', () => {
+        saveCheckpoint({ cwd: CWD, checkpointDirName: CHECKPOINT_DIR, frontmatter: { name: 'lane' }, body: '## Goal\nG\n' });
+        const original = listActive(CWD, CHECKPOINT_DIR)[0]!.path;
+        const out = captureStdout(() => verbResume(parseArgs(['resume', 'lane']), CWD, cfg));
+        const printed = /^File: (.*)$/m.exec(out)![1]!;
+        expect(printed).not.toBe(original);
+        expect(fs.existsSync(printed)).toBe(true);
+        expect(printed).toContain(`${path.sep}archive${path.sep}`);
+        expect(out).toContain(`moved to: ${printed}`);
+        expect(fs.existsSync(original)).toBe(false);
+    });
+});

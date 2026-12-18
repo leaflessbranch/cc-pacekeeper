@@ -188,3 +188,15 @@ describe('checkpoint resume keys', () => {
         expect(issues?.some(i => i.startsWith('checkpoint.resume_mode'))).toBe(true);
     });
 });
+
+describe('resume_budget_chars bounds', () => {
+    test('28,000 is accepted; more than can arrive inline is not', async () => {
+        const { configFile, configValidationIssues } = await import('../config');
+        const file = configFile();
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, JSON.stringify({ checkpoint: { resume_budget_chars: 28_000 } }));
+        expect(configValidationIssues()).toEqual([]);
+        fs.writeFileSync(file, JSON.stringify({ checkpoint: { resume_budget_chars: 28_001 } }));
+        expect(configValidationIssues()?.some(i => i.startsWith('checkpoint.resume_budget_chars'))).toBe(true);
+    });
+});

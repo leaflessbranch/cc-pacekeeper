@@ -23,7 +23,7 @@ const ConfigSchema = z.object({
     checkpoint: z.object({
         stale_after_days: z.number().int().positive(),
         archive_keep_days: z.number().int().positive(),
-        resume_budget_chars: z.number().int().min(2_000).max(200_000),
+        resume_budget_chars: z.number().int().min(2_000).max(28_000),
         resume_mode: z.enum(['compact', 'clear']),
         resume_after_clear: z.boolean()
     }),
@@ -101,7 +101,7 @@ export const DEFAULT_CONFIG: Config = {
     checkpoint: {
         stale_after_days: 14,
         archive_keep_days: 90,
-        // Most characters `resume`/`peek` print and the post-compaction injection carries; a longer checkpoint is shortened by section.
+        // Most characters `resume`/`peek` print; a longer checkpoint is shortened by section. At most 28,000: more cannot arrive inline (the post-compaction injection has its own 8,000).
         resume_budget_chars: 25_000,
         // 'clear' makes the critical-context directive end with "you can /clear" instead of relying on compaction.
         resume_mode: 'compact',

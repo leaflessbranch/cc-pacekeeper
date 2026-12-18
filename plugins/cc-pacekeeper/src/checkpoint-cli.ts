@@ -377,8 +377,6 @@ export function verbResume(args: Args, cwd: string, cfg: ReturnType<typeof loadC
     const ckpt = resolveTarget(args.positional[0], active);
     if (!ckpt) { process.exitCode = active.length === 0 ? 0 : (args.positional[0] ? 1 : 0); return; }
 
-    printOrientation(ckpt, cfg.checkpoint.resume_budget_chars);
-
     // Same rule as `save`: record the resuming session only when its id is the
     // one with a transcript (see verbSave).
     const sidFlag = sessionIdFlagOf(args);
@@ -387,6 +385,8 @@ export function verbResume(args: Args, cwd: string, cfg: ReturnType<typeof loadC
         resumed_at: new Date().toISOString(),
         ...(sessionId ? { resumed_by_session: sessionId } : {})
     });
+    // The File: line names where the file is now, not where it was.
+    printOrientation(moved ? { ...ckpt, path: moved } : ckpt, cfg.checkpoint.resume_budget_chars);
     if (moved) {
         process.stdout.write(`\nCheckpoint marked resumed and moved to: ${moved}\n`);
     }

@@ -754,3 +754,32 @@ describe('after /clear', () => {
         expect(hooks.SessionEnd[0].hooks[0].timeout).toBe(2);
     });
 });
+
+describe('checkpoint.resume_mode reaches the critical directive', () => {
+    function criticalDirective(config?: unknown): string {
+        writeUsage(40);
+        if (config) {
+            fs.mkdirSync(path.join(HOME, '.config', 'cc-pacekeeper'), { recursive: true });
+            fs.writeFileSync(path.join(HOME, '.config', 'cc-pacekeeper', 'config.json'), JSON.stringify(config));
+        }
+        return runTick({ session_id: newSid(), hook_event_name: 'PreToolUse', tool_name: 'Read', transcript_path: writeTranscript(190_000) });
+    }
+
+    test('"clear" gives the clear-mode text, and resume_after_clear picks its ending', () => {
+        const out = criticalDirective({ checkpoint: { resume_mode: 'clear' } });
+        expect(out).toContain('Context window at critical');
+        expect(out).toContain('save again');
+        expect(out).toContain('the fresh session is told to resume it');
+    });
+
+    test('"clear" with resume_after_clear false tells the user to resume by hand', () => {
+        const out = criticalDirective({ checkpoint: { resume_mode: 'clear', resume_after_clear: false } });
+        expect(out).toContain('then they run /cc-pacekeeper:checkpoint resume in the fresh session');
+    });
+
+    test('the default is the compact text', () => {
+        const out = criticalDirective();
+        expect(out).toContain('Context window at critical');
+        expect(out).not.toContain('save again');
+    });
+});
