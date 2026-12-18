@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
+import { spawnSync } from 'child_process';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -25,6 +26,20 @@ afterEach(() => {
 });
 
 describe('readContextTokens', () => {
+    // On resume Claude Code writes an assistant row with model "<synthetic>",
+    // "No response requested." and all-zero usage: not a reading.
+    test('a synthetic "No response requested." row does not replace the last real reading or model', () => {
+        const real = { type: 'assistant', message: { model: 'claude-opus-5-5', usage: { input_tokens: 350_000, output_tokens: 10 } } };
+        const synthetic = { type: 'assistant', message: { model: '<synthetic>', content: [{ type: 'text', text: 'No response requested.' }], usage: { input_tokens: 0, output_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 } } };
+        fs.writeFileSync(TRANSCRIPT, [real, synthetic].map(l => JSON.stringify(l)).join('\n') + '\n');
+        expect(readContextTokens(TRANSCRIPT)?.contextLength).toBe(350_000);
+        expect(readContextTokens(TRANSCRIPT)?.model).toBe('claude-opus-5-5');
+        expect(readMostRecentModel(TRANSCRIPT)).toBe('claude-opus-5-5');
+        fs.writeFileSync(TRANSCRIPT, JSON.stringify(synthetic) + '\n');
+        expect(readContextTokens(TRANSCRIPT)).toBeNull();
+        expect(readMostRecentModel(TRANSCRIPT)).toBeNull();
+    });
+
     test('returns null when file missing', () => {
         expect(readContextTokens('/nonexistent/file.jsonl')).toBeNull();
     });
@@ -483,6 +498,22 @@ describe('settings.local.json at the repository root', () => {
         expect(readWindowSetting('claude-opus-5-5', wt)?.window).toBe(500_000);
     });
 
+    // The docs keep the file with .claude/settings.json when the repository root is the home
+    // directory. os.homedir() is fixed at process start under bun, so ask a child with HOME set.
+    test('a repository rooted at the home directory does not contribute a root file', () => {
+        const home = path.join(configDir(), 'home');
+        const sub = path.join(home, 'work');
+        fs.mkdirSync(path.join(home, '.git'), { recursive: true });
+        fs.mkdirSync(sub, { recursive: true });
+        write(path.join(home, '.claude', 'settings.local.json'), { autoCompactWindow: '500k' });
+        const ask = (): string => spawnSync('bun', ['-e',
+            `import { repoRootFor } from ${JSON.stringify(path.join(import.meta.dir, '..', 'cache-ttl'))};\nconsole.log(String(repoRootFor(${JSON.stringify(sub)})));`
+        ], { env: { ...process.env, HOME: home }, encoding: 'utf8' }).stdout.trim();
+        expect(ask()).toBe('undefined');
+        fs.mkdirSync(path.join(sub, '.git'));
+        expect(ask()).toBe(sub);   // a repository below home still counts
+    });
+
     test('no repository: only the starting directory', () => {
         const dir = path.join(configDir(), 'plain', 'deep');
         fs.mkdirSync(dir, { recursive: true });
@@ -618,6 +649,15 @@ describe('400K auto default and per-model sizes', () => {
         expect(run(ctx(410_000), true, 'claude-opus-4-6')).toEqual({ tokens: ONE_M_AUTOCOMPACT_TOKENS, source: 'model-default', raised: false });
         writeSettings({ modelSettings: { 'claude-opus-5-5': { autoCompactWindow: 500000 } } });
         expect(run(ctx(410_000), true)).toEqual({ tokens: 467_000, source: 'settings', raised: false });
+    });
+
+    test('resolveAutoCompactWindow reads autoCompactEnabled from the projectDir it is given', () => {
+        const elsewhere = path.join(configDir(), 'elsewhere');
+        fs.mkdirSync(path.join(elsewhere, '.claude'), { recursive: true });
+        fs.writeFileSync(path.join(elsewhere, '.claude', 'settings.json'), JSON.stringify({ autoCompactEnabled: false }));
+        expect(resolveAutoCompactWindow('claude-opus-5-5', 200_000, 1_000_000).source).toBe('auto-400k');
+        expect(resolveAutoCompactWindow('claude-opus-5-5', 200_000, 1_000_000, { projectDir: elsewhere }))
+            .toEqual({ tokens: ONE_M_AUTOCOMPACT_TOKENS, source: 'model-default' });
     });
 
     test('autoCompactEnabled false in settings keeps ~967k for a native-1M model', () => {

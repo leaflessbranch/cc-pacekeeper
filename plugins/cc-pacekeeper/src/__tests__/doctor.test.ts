@@ -113,12 +113,22 @@ describe('doctor', () => {
             expect(saved).toContain('all models=100000');          // clamped, not the raw 50000
             expect(saved).not.toContain('opus=');                   // an alias can never match a model id
             expect(saved).toContain('claude-fable-5-2=auto');       // the canonical id, as it is matched
+            fs.writeFileSync(path.join(tmp, 'settings.json'), JSON.stringify({ modelSettings: { 'my-gateway-model': { autoCompactWindow: 400000 }, sonnet: { autoCompactWindow: 300000 } } }));
+            fs.mkdirSync(path.join(tmp, 'project', '.claude'), { recursive: true });
+            fs.writeFileSync(path.join(tmp, 'project', '.claude', 'settings.json'), JSON.stringify({ modelSettings: { opus: { autoCompactWindow: 300000 } } }));
+            const gateway = await detail();
+            expect(gateway).toContain('my-gateway-model=400000');   // a gateway id can match, so it is shown
+            expect(gateway).not.toContain('sonnet=');
+            expect(gateway).not.toContain(': ;');                    // an alias-only file lists nothing
+            expect(gateway).not.toContain('settings.json: .');
+            fs.rmSync(path.join(tmp, 'project'), { recursive: true });
 
             process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = '50000';
             expect(await detail()).toContain('sets a window of 100000');
 
-            process.env.DISABLE_AUTO_COMPACT = 'yes';
             process.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE = '80';
+            expect(await detail()).toContain('80% of (the window minus 20K');
+            process.env.DISABLE_AUTO_COMPACT = 'yes';
             const off = await detail();
             expect(off).toContain('Auto-compaction is off');
             expect(off).toContain('A window above is still applied as written');

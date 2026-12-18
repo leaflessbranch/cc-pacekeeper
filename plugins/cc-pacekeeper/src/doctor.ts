@@ -103,9 +103,13 @@ export async function runDoctor(opts: { network?: boolean; transcript?: string }
         if (fromEnv !== null) {
             parts.push(`CLAUDE_CODE_AUTO_COMPACT_WINDOW=${process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW} sets a window of ${size(fromEnv)} (at least 100000, and no larger than a model's own window) for every model; the settings files are not consulted.`);
         } else {
-            // Only canonical ids can match: an alias key such as "opus" never does.
-            const saved = windowSettingsByScope(projectDir).map(s =>
-                `${s.file}: ${[...[...s.perModel].filter(([id]) => id.startsWith('claude-')).map(([id, w]) => `${id}=${size(w)}`), ...(s.topLevel !== null ? [`all models=${size(s.topLevel)}`] : [])].join(', ')}`);
+            // A Claude Code alias key ("opus", "sonnet") never matches: hooks carry full
+            // model ids. Any other key can, a gateway's model id included.
+            const isAlias = (id: string): boolean => /^(opus|sonnet|haiku|fable|mythos|best|default|opusplan)$/.test(id);
+            const saved = windowSettingsByScope(projectDir).flatMap(s => {
+                const items = [...[...s.perModel].filter(([id]) => !isAlias(id)).map(([id, w]) => `${id}=${size(w)}`), ...(s.topLevel !== null ? [`all models=${size(s.topLevel)}`] : [])];
+                return items.length > 0 ? [`${s.file}: ${items.join(', ')}`] : [];
+            });
             parts.push(saved.length > 0
                 ? `saved windows, highest precedence first: ${saved.join('; ')}. For a model, the first file that names it or sets a size for all models decides.`
                 : 'no window saved in the project-local, project or user settings.json.');
@@ -117,7 +121,7 @@ export async function runDoctor(opts: { network?: boolean; transcript?: string }
         const pct = parsePctOverride(process.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE);
         if (pct !== null) {
             parts.push(autoOn
-                ? `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=${pct}: compaction at ${pct}% of the window minus 20K (inferred from live runs) when that is earlier, no effect on a model that compacts at its full limit, and native-1M models default to a 1M window${process.env.CLAUDE_CODE_REMOTE ? ' (not in a cloud session, which CLAUDE_CODE_REMOTE marks)' : ''}.`
+                ? `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=${pct}: compaction at ${pct}% of (the window minus 20K, inferred from live runs) when that is earlier, no effect on a model that compacts at its full limit, and native-1M models default to a 1M window${process.env.CLAUDE_CODE_REMOTE ? ' (not in a cloud session, which CLAUDE_CODE_REMOTE marks)' : ''}.`
                 : `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=${pct} is ignored while auto-compaction is off.`);
         }
         parts.push('Not visible to a hook, so not followed: the --autocompact flag, managed and server-managed settings, a --settings file, a size saved only to your claude.ai account, and a window Claude Code raises for a large system prompt. CLAUDE_CODE_AUTO_COMPACT_WINDOW changes where Claude Code itself compacts, for every model, and overrides /autocompact, the flag and the settings; pacekeeper follows it.');

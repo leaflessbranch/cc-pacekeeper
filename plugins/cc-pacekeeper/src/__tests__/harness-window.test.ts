@@ -122,6 +122,46 @@ describe('400K auto default and the remembered raise', () => {
         });
     });
 
+    // A Stop that carries context re-opens the turn: hold the note for the next tick that is not a Stop.
+    test('the switch note waits out a Stop and is delivered once', () => {
+        withHome((home, transcript) => {
+            fs.writeFileSync(transcript, usage(410_000));
+            const stop = tick(home, { hook_event_name: 'Stop', model: MODEL, context_window: { context_window_size: 1_000_000 } });
+            expect(stop).not.toContain('Context passed 400K');
+            expect(state(home)['win-1']!.autoWindowRaised).toBe(MODEL);
+            const next = prompt(home);
+            expect(next).toContain('Context passed 400K without compacting');
+            expect(prompt(home)).not.toContain('Context passed 400K');
+        });
+    });
+
+    test('the note only says an earlier critical notice no longer applies when one was sent', () => {
+        withHome((home, transcript) => {
+            fs.writeFileSync(transcript, usage(410_000));
+            const first = toolHook(home, MODEL);
+            expect(first).toContain('Context passed 400K without compacting');
+            expect(first).not.toContain('no longer applies');
+        });
+        withHome((home, transcript) => {
+            fs.writeFileSync(transcript, usage(340_000));
+            expect(toolHook(home, MODEL)).toContain('Context window at critical');
+            fs.writeFileSync(transcript, usage(410_000));
+            expect(prompt(home)).toContain('critical notice sent earlier no longer applies');
+        });
+    });
+
+    test('a synthetic resume row after a real reading changes nothing: same ctx, window and flag', () => {
+        withHome((home, transcript) => {
+            fs.writeFileSync(transcript, usage(410_000));
+            toolHook(home, MODEL);
+            expect(state(home)['win-1']!.autoWindowRaised).toBe(MODEL);
+            fs.appendFileSync(transcript, usage(0, '<synthetic>'));
+            expect(prompt(home)).toContain('ctx 42%');
+            expect(prompt(home)).not.toContain('ctx 0%');
+            expect(state(home)['win-1']!.autoWindowRaised).toBe(MODEL);
+        });
+    });
+
     test('a prompt that sees the compact boundary as the newest entry clears the flag without a compact start', () => {
         withHome((home, transcript) => {
             fs.writeFileSync(transcript, usage(410_000));

@@ -49,6 +49,10 @@ const CompactBoundarySchema = z.object({
     compactMetadata: z.object({ postTokens: z.number().optional() }).optional()
 });
 
+/** On resume Claude Code writes an assistant row with this model, "No response
+ *  requested." and all-zero usage. It is not a reading and not a model. */
+const SYNTHETIC_MODEL = '<synthetic>';
+
 export interface ContextTokens {
     inputTotal: number;
     outputTotal: number;
@@ -84,6 +88,7 @@ export function readContextTokens(transcriptPath: string): ContextTokens | null 
         const parsed = AssistantMessageSchema.safeParse(obj);
         if (!parsed.success) continue;
         if (parsed.data.isSidechain === true) continue;
+        if (parsed.data.message?.model === SYNTHETIC_MODEL) continue;
         const usage = parsed.data.message?.usage;
         if (!usage) continue;
         const input = usage.input_tokens ?? 0;
@@ -124,7 +129,7 @@ export function readMostRecentModel(transcriptPath: string): string | null {
         if (!parsed.success) continue;
         if (parsed.data.isSidechain === true) continue;
         const model = parsed.data.message?.model;
-        if (model) return model;
+        if (model && model !== SYNTHETIC_MODEL) return model;
     }
     return null;
 }

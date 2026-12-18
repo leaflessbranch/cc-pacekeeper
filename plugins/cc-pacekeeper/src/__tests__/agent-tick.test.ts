@@ -289,6 +289,11 @@ describe('subagent branches', () => {
         expect(entry?.blockPctAtStart).toBe(80);
     });
 
+    test('with no usage data the contract does not open with a bare status line', () => {
+        const out = runTick({ session_id: newSid(), hook_event_name: 'SubagentStart', agent_id: 'ag-n' });
+        expect(out).toContain('"additionalContext":"[pacekeeper] Budget contract');
+    });
+
     test('subagent PreToolUse gets the compact tick line with the baked pause point, no ctx', () => {
         writeUsage(45);
         const sid = newSid();

@@ -79,7 +79,11 @@ const SessionEntrySchema = z.object({
     // to the 400K `auto` default: the session is really on a larger window (a resume already past 400K, a
     // scheduled task, an older Claude Code, a size saved only to a claude.ai
     // account), so the 1M compaction point applies. Cleared on compaction.
-    autoWindowRaised: z.string().optional()
+    autoWindowRaised: z.string().optional(),
+    // The one-line "window switched to ~967K" note, waiting for a tick that is
+    // not a Stop (a Stop that carries context re-opens the turn). 'after-critical'
+    // when a context-critical notice had been sent before the switch.
+    windowRaisedNote: z.enum(['plain', 'after-critical']).optional()
 });
 
 export type SessionEntry = z.infer<typeof SessionEntrySchema>;

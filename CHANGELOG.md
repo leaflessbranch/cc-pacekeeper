@@ -28,6 +28,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `CLAUDE_CODE_AUTO_COMPACT_WINDOW=1M` change where Claude Code itself
   compacts (the env var applies to every model and overrides the command, the
   flag and the settings), and pacekeeper then measures against it.
+- **An interrupted session no longer reads 0%.** On resume Claude Code writes
+  a `<synthetic>` "No response requested." assistant row with all-zero usage.
+  It was taken as the newest reading, so ctx showed 0% on a model that does not
+  exist, could re-fire the critical directive and clear the 400K memory. Such
+  rows are now skipped; the last real reading stands.
+- The window-switch note is held until a tick that is not a `Stop` (a Stop that
+  carries context re-opens the turn), and only says an earlier critical notice
+  no longer applies when one was sent.
+- A subagent contract with no usage data no longer starts with an empty
+  `[pacekeeper]` line.
 - **Subagents are no longer paused on the parent's context.** A subagent
   hook's `transcript_path` is the parent's, so its context percentage was the
   parent's: at 340K on a 1M model every subagent tool call said to return
@@ -69,7 +79,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - `doctor` lists the saved auto-compact windows it finds, with their files and
-  the size that applies (clamped, canonical model ids only), and what a hook
+  the size that applies (clamped; model ids that can match, aliases such as `opus` hidden), and what a hook
   cannot see (the `--autocompact` flag, managed and server-managed settings, a
   `--settings` file). `CLAUDE_CODE_AUTO_COMPACT_WINDOW` changes where Claude
   Code itself compacts, for every model, and pacekeeper follows it.

@@ -71,7 +71,8 @@ function promptStartsWithMarker(prompt: string | undefined, marker: string): boo
 }
 
 /** One line, on the tick where a session's window switches from ~367K to ~967K. */
-const WINDOW_RAISED_NOTE = '[pacekeeper] Context passed 400K without compacting, so this session is on a larger window: ctx is now measured against ~967K. A context-critical notice sent earlier no longer applies.';
+const WINDOW_RAISED_NOTE = '[pacekeeper] Context passed 400K without compacting, so this session is on a larger window: ctx is now measured against ~967K.';
+const WINDOW_RAISED_AFTER_CRITICAL = ' A context-critical notice sent earlier no longer applies.';
 
 async function main(): Promise<void> {
     const stdin = await readStdinJson();
@@ -214,8 +215,18 @@ async function main(): Promise<void> {
         const sessionWindow = resolveSessionWindow(model, cfg.context_window_size, harnessWindow, ctxTokens, wasRaised, process.env.CLAUDE_PROJECT_DIR ?? cwd);
         const raisedFor = sessionWindow.raised ? modelKey : undefined;
         if (sessionEntry.autoWindowRaised !== raisedFor) updateSession(key, nowMs, { autoWindowRaised: raisedFor });
-        // Once per raise: a critical notice sent on the 367K scale no longer holds.
-        if (raisedFor !== undefined && !wasRaised) windowRaisedNote = WINDOW_RAISED_NOTE;
+        // Once per raise, held until a tick that is not a Stop (a Stop that
+        // carries context re-opens the turn). A critical notice sent on the
+        // 367K scale no longer holds, but only say so if one was sent.
+        const stored = sessionEntry.windowRaisedNote;
+        const pending = raisedFor === undefined ? undefined
+            : !wasRaised ? (sessionEntry.ctxAutoSaveArmed ? 'after-critical' as const : 'plain' as const) : stored;
+        let remaining = pending;
+        if (pending !== undefined && event !== 'Stop') {
+            windowRaisedNote = WINDOW_RAISED_NOTE + (pending === 'after-critical' ? WINDOW_RAISED_AFTER_CRITICAL : '');
+            remaining = undefined;
+        }
+        if (remaining !== stored) updateSession(key, nowMs, { windowRaisedNote: remaining });
         const usableWindow = sessionWindow.tokens;
         ctxPct = ctxTokens ? contextPercent(ctxTokens.contextLength, usableWindow) : null;
     }
