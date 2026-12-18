@@ -9,7 +9,7 @@ const TICK = path.join(import.meta.dir, '..', 'tick.ts');
 // The developer's own cache-TTL settings would switch keepalive off.
 function isolatedEnv(home: string): Record<string, string | undefined> {
     const env: Record<string, string | undefined> = { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: path.join(home, '.claude') };
-    for (const k of ['DISABLE_PROMPT_CACHING', 'FORCE_PROMPT_CACHING_5M', 'CLAUDE_CODE_PROMPT_CACHE_TTL', 'ENABLE_PROMPT_CACHING_1H', 'CLAUDE_PROJECT_DIR']) delete env[k];
+    for (const k of ['DISABLE_PROMPT_CACHING', 'FORCE_PROMPT_CACHING_5M', 'CLAUDE_CODE_PROMPT_CACHE_TTL', 'ENABLE_PROMPT_CACHING_1H', 'CLAUDE_PROJECT_DIR', 'CLAUDE_CODE_SESSION_ATTENDED']) delete env[k];
     return env;
 }
 
@@ -37,7 +37,7 @@ function writePendingCheckpoint(cwd: string): void {
         '---\nstatus: active\ncreated_at: 2026-07-04T10:00:00.000Z\n---\n\nwork in progress\n'
     );
 }
-function runStopTick(home: string, extra: Record<string, unknown> = {}): string {
+function runStopTick(home: string, extra: Record<string, unknown> = {}, env: Record<string, string> = {}): string {
     const res = spawnSync('bun', ['run', TICK], {
         input: JSON.stringify({
             session_id: 'ka-wiring',
@@ -46,7 +46,7 @@ function runStopTick(home: string, extra: Record<string, unknown> = {}): string 
             transcript_path: path.join(home, 't.jsonl'),
             ...extra
         }),
-        env: isolatedEnv(home),
+        env: { ...isolatedEnv(home), ...env },
         encoding: 'utf8'
     });
     return res.stdout ?? '';
@@ -82,6 +82,36 @@ describe('Stop hook keepalive wiring', () => {
         expect(out).toMatch(/bin\/pacekeeper-idle-wait\\?" --session ka-wiring/);
         expect(out).not.toContain('CronCreate');
         expect(out).toContain('idle');
+    });
+
+    test('an unattended run (claude -p, SDK) gets no waiter: the process would wait for it to exit', () => {
+        const home = fs.mkdtempSync(path.join(os.tmpdir(), 'pace-ka-'));
+        fs.mkdirSync(path.join(home, '.cache', 'cc-pacekeeper'), { recursive: true });
+        fs.writeFileSync(
+            path.join(home, '.cache', 'cc-pacekeeper', 'usage.json'),
+            JSON.stringify({
+                sessionUsage: 45,
+                sessionResetAt: new Date(Date.now() + 3 * 3600_000).toISOString(),
+                weeklyUsage: 40,
+                fetchedAt: Date.now()
+            })
+        );
+        fs.writeFileSync(path.join(home, 't.jsonl'), '');
+        writePendingCheckpoint(path.join(home, 'proj'));
+
+        const unattended = runStopTick(home, {}, { CLAUDE_CODE_SESSION_ATTENDED: '0' });
+        // A legacy keepalive cron is still deleted there.
+        const legacy = runStopTick(home, {
+            session_id: 'ka-legacy',
+            session_crons: [{ id: 'abc12345', recurring: true, prompt: '[pacekeeper-keepalive] ping' }]
+        }, { CLAUDE_CODE_SESSION_ATTENDED: '0' });
+        const attended = runStopTick(home, {}, { CLAUDE_CODE_SESSION_ATTENDED: '1' });
+        fs.rmSync(home, { recursive: true, force: true });
+
+        expect(unattended).not.toContain('[pacekeeper-keepalive]');
+        expect(legacy).toContain('CronDelete');
+        expect(legacy).not.toContain('run_in_background');
+        expect(attended).toContain('run_in_background: true');
     });
 
     test('a live waiter registered for the session suppresses the directive', () => {

@@ -242,12 +242,16 @@ export function keepaliveDirective(args: {
     hasPendingWork?: boolean;
     /** The main conversation's configured cache TTL (cache-ttl.ts). */
     cacheTtl?: CacheTtl;
+    /** Nobody is at this session (`claude -p`, SDK). Such a process stays open
+     * until its background commands exit, so a waiter would hold it up. */
+    unattended?: boolean;
 }): KeepaliveDecision {
     const { cfg, snap } = args;
     const parts: string[] = [];
     if (args.legacyCron.hasPending) parts.push(legacyCronDeleteText(args.legacyCron));
 
     const wanted = cfg.keepalive.enabled
+        && !args.unattended
         && !(cfg.keepalive.require_pending && args.hasPendingWork === false)
         && !onUsageCredits(snap)
         // On a 5-minute TTL (or no caching) the cache is gone long before a ping.

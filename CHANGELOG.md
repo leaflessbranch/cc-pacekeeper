@@ -6,6 +6,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.11.1]
+
+### Fixed
+
+- **`claude -p` and SDK runs no longer hang on the keepalive waiter.** With a
+  checkpoint pending, the plugin had Claude start its idle waiter at the end of
+  the turn, and Claude Code keeps such a run open until its background commands
+  exit. Each time the waiter ended, a keepalive turn started the next one, so
+  the run could go on for hours, with the keepalive reply as its last result.
+  Keepalive now stays off where Claude Code marks the session unattended
+  (`CLAUDE_CODE_SESSION_ATTENDED=0`). Terminal and desktop app sessions keep it.
+
 ## [0.11.0]
 
 ### Added
