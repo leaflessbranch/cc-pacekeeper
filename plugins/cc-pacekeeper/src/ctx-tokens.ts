@@ -372,9 +372,8 @@ export interface AutoCompactOpts {
  * window, Claude Code 2.1.334+), unless this session has already run past
  * 400K without compacting (`raised`), or auto-compaction is off; ~967K for
  * any other 1M window, or when CLAUDE_AUTOCOMPACT_PCT_OVERRIDE is set
- * outside a cloud session (it "makes the default window 1M"); 33K below the
- * window for other models, which is their full window when auto-compaction
- * is off.
+ * outside a cloud session (it "makes the default window 1M"); the full
+ * window otherwise.
  *
  * Historical note: until 0.10 the denominator was 0.8 × window (ccstatusline's
  * "usable" ratio). On 1M models that reported ~95% at a real 760K, ~200K short
@@ -403,12 +402,11 @@ export function autoCompactWindow(
         if (auto400k && !opts.raised) return { tokens: compactionPoint(AUTO_400K_WINDOW_TOKENS, pct), source: 'auto-400k' };
         return { tokens: compactionPoint(1_000_000, pct), source: auto400k ? 'auto-raised' : 'model-default' };
     }
-    // The docs state no compaction point for other windows ("compacts when the
-    // conversation reaches the model's context limit"). The one datum is the
-    // sub-agents doc's automatic compaction at preTokens 167189 on a 200K
-    // window, which fits the same 33K reserve; this rests on that example, not
-    // on a stated rule. With auto-compaction off a session runs to its limit.
-    return { tokens: compactionPoint(maxTokens, pct, autoCompact ? AUTOCOMPACT_RESERVE_TOKENS : 0), source: 'model-default' };
+    // Models without a 1M window compact at their full window by default
+    // (model-config: "when the conversation reaches the model's context
+    // limit"); observed live on 2.1.352: claude-haiku-4-5 on defaults
+    // auto-compacted between 198K and 202K. No reserve here.
+    return { tokens: compactionPoint(maxTokens, pct, 0), source: 'model-default' };
 }
 
 /**

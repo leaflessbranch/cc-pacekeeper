@@ -111,9 +111,9 @@ export async function runDoctor(opts: { network?: boolean; transcript?: string }
                 : 'no window saved in the project-local, project or user settings.json.');
         }
         parts.push(autoOn
-            ? 'Where no window applies: current native-1M models (Fable, Sonnet 5+, Haiku 5.5, Opus 4.7+) default to a 400K window on Claude Code 2.1.334+, and a session seen past 400K without compacting is treated as 1M until it compacts; other 1M windows are 1M; other models compact 33K below their window (200K: ~167K).'
+            ? 'Where no window applies: current native-1M models (Fable, Sonnet 5+, Haiku 5.5, Opus 4.7+) default to a 400K window on Claude Code 2.1.334+, and a session seen past 400K without compacting is treated as 1M until it compacts; other 1M windows are 1M; other models compact at their full window.'
             : 'Auto-compaction is off (DISABLE_AUTO_COMPACT, DISABLE_COMPACT or autoCompactEnabled), so a session runs to its limit: where no window applies, 1M windows count to ~967K and other models to their full window. A window above is still applied as written.');
-        parts.push('Compaction runs about 33K below the window (documented for 400K and 1M, inferred from one example at 200K, assumed for other sizes), and ctx% reads 100% there.');
+        parts.push('Compaction runs about 33K below the window (documented for 400K and 1M, assumed for other sizes; models without a 1M window compact at their full window by default), and ctx% reads 100% there.');
         const pct = parsePctOverride(process.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE);
         if (pct !== null) {
             parts.push(autoOn

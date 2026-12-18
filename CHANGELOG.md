@@ -19,10 +19,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   a compaction is on a larger window (the 400K default is still rolling out,
   and resumed conversations past 400K, scheduled tasks and older Claude Code
   versions run at 1M), so it switches to about 967K until its next compaction.
-  Behaviour change: such a session, with no size saved, gets its warn and
-  critical directives, and one context auto-save, early (critical at about
-  330K) before it switches; this can happen once per compaction cycle.
-  `/autocompact 1M` or `CLAUDE_CODE_AUTO_COMPACT_WINDOW=1M` avoids it.
+  Behaviour change: such a session, with no size saved, gets the context
+  critical directive and one context auto-save early (at about 330K, 90% of
+  367K) before it switches; this can happen once per compaction cycle. The
+  tick that switches adds one line saying context passed 400K, ctx is now
+  measured against about 967K, and the earlier critical notice no longer
+  applies. Setting a window yourself avoids it: `/autocompact 1M` and
+  `CLAUDE_CODE_AUTO_COMPACT_WINDOW=1M` change where Claude Code itself
+  compacts (the env var applies to every model and overrides the command, the
+  flag and the settings), and pacekeeper then measures against it.
+- **Subagents are no longer paused on the parent's context.** A subagent
+  hook's `transcript_path` is the parent's, so its context percentage was the
+  parent's: at 340K on a 1M model every subagent tool call said to return
+  `PAUSED-BUDGET`. Subagent ticks and the SubagentStart contract now carry no
+  context reading (their status line no longer shows `ctx`); the 5-hour and
+  weekly meters still pause them.
 - **Sizes saved by `/autocompact` are read.** Claude Code saves them per model
   under `modelSettings`; they were ignored. They are now read from the
   project-local, project and user settings files, in that order: the first file
@@ -30,20 +41,32 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the model's entry wins, `"auto"` included. Managed settings are not read.
 - **A saved or env window is measured where Claude Code compacts, about 33K
   below it.** `/autocompact 1M` reads 100% at about 967K, not 1M. The 33K is
-  documented for 400K and 1M windows and assumed for other sizes.
+  documented for 400K and 1M windows and seen live at 100K
+  (compaction near 67K); assumed for other sizes. Models without a 1M window
+  compact at their full window by default, and are still measured against it.
 - `CLAUDE_CODE_AUTO_COMPACT_WINDOW` accepts `k`/`M` suffixes as Claude Code
   does (`1M`, `500k`; `1M` used to be read as 100K), and a value that is not a
   size is ignored instead of being read as the 100K minimum.
 - `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` is honoured: compaction at that percentage
   of the window when that is earlier, and a 1M default window on native-1M
-  models.
+  models, except in a cloud session (`CLAUDE_CODE_REMOTE`), where it applies
+  to the 400K default.
+- **Auto-compaction off is detected the way Claude Code defines it.**
+  `autoCompactEnabled` is read from the project-local, project and user
+  settings (it was the user file only), and `DISABLE_AUTO_COMPACT` and
+  `DISABLE_COMPACT` take `1`, `true`, `yes` or `on` in any casing.
+- **`settings.local.json` is read at the repository root**, where Claude Code
+  keeps it since 2.1.211 (the main checkout's root in a linked worktree), as
+  well as in the starting directory. Found by looking for `.git`, without
+  running git.
 
 ### Changed
 
-- `doctor` lists the saved auto-compact windows it finds, with their files, and
-  what a hook cannot see (the `--autocompact` flag, managed and server-managed
-  settings, a `--settings` file); set `CLAUDE_CODE_AUTO_COMPACT_WINDOW` to tell
-  pacekeeper about those.
+- `doctor` lists the saved auto-compact windows it finds, with their files and
+  the size that applies (clamped, canonical model ids only), and what a hook
+  cannot see (the `--autocompact` flag, managed and server-managed settings, a
+  `--settings` file). `CLAUDE_CODE_AUTO_COMPACT_WINDOW` changes where Claude
+  Code itself compacts, for every model, and pacekeeper follows it.
 
 ## [0.10.1]
 
