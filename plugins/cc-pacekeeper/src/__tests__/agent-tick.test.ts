@@ -507,6 +507,51 @@ describe('SessionStart(compact) re-orientation', () => {
         expect(ctx).not.toMatch(/ctx (8|9)\d%/);
     });
 
+    test('a 16K checkpoint in the new template\'s order keeps Next and In flight, and the whole injection stays under 10,000', () => {
+        const sid = newSid();
+        writeUsage(40);
+        const transcript = writeCompactedTranscript();
+        runTick({ session_id: sid, hook_event_name: 'UserPromptSubmit', prompt: 'hi', transcript_path: transcript });
+        const row = (n: number) => `- completed step ${n} ${'s'.repeat(70)}\n`;
+        const body = [
+            '## Goal\nFinish the migration\n',
+            '## Constraints\nNo ETAs.\n',
+            `## Status\n${Array.from({ length: 110 }, (_, i) => row(i)).join('')}`,
+            '## In flight\nEditing src/migrate.ts: the second half of the rewrite is half done.\n',
+            '## Next\nNEXT-STEP-MARKER run the migration against the staging copy.\n',
+            `## Decisions\n${Array.from({ length: 80 }, (_, i) => `- decision ${i} ${'d'.repeat(70)}\n`).join('')}`,
+            '## Open questions\nnone\n',
+            '## References\n- src/migrate.ts: the file being rewritten\n'
+        ].join('\n');
+        expect(body.length).toBeGreaterThan(15_000);
+        expect(body.indexOf('## In flight')).toBeGreaterThan(8_500);
+        saveCheckpoint({ cwd: path.join(HOME, 'proj'), checkpointDirName: '.claude-checkpoints', frontmatter: { name: 'lane' }, body });
+        const out = runTick({ session_id: sid, hook_event_name: 'SessionStart', source: 'compact', transcript_path: transcript });
+        const ctx = JSON.parse(out).hookSpecificOutput.additionalContext as string;
+        expect(ctx).toContain('## Next\nNEXT-STEP-MARKER run the migration against the staging copy.');
+        expect(ctx).toContain('## In flight');
+        expect(ctx).toContain('[shortened; full text in .claude-checkpoints/');
+        expect(ctx.length).toBeLessThan(10_000);
+    });
+
+    test('a 60K checkpoint with ten pending handoffs stays under 10,000', () => {
+        const sid = newSid();
+        writeUsage(40);
+        const transcript = writeCompactedTranscript();
+        runTick({ session_id: sid, hook_event_name: 'UserPromptSubmit', prompt: 'hi', transcript_path: transcript });
+        for (let i = 0; i < 10; i++) {
+            writeHandoff({ cwd: path.join(HOME, 'proj'), checkpointDirName: '.claude-checkpoints', agentId: `agent-${i}-${'a'.repeat(20)}`, agentType: 'general-purpose', trigger: 'budget', body: 'b' });
+        }
+        const body = `## Goal\nG\n\n## Status\n${'- status line '.repeat(5000)}\n\n## Next\nNEXT-STEP-MARKER\n`;
+        expect(body.length).toBeGreaterThan(60_000);
+        saveCheckpoint({ cwd: path.join(HOME, 'proj'), checkpointDirName: '.claude-checkpoints', frontmatter: { name: 'lane' }, body });
+        const out = runTick({ session_id: sid, hook_event_name: 'SessionStart', source: 'compact', transcript_path: transcript });
+        const ctx = JSON.parse(out).hookSpecificOutput.additionalContext as string;
+        expect(ctx).toContain('NEXT-STEP-MARKER');
+        expect(ctx).toContain('10 paused subagent handoff');
+        expect(ctx.length).toBeLessThan(10_000);
+    });
+
     /** HOME/proj as a git repo with a linked worktree at HOME/proj/.worktrees/wt. */
     function projectWithWorktree(): { proj: string; wt: string } {
         // NOT under HOME: everything below the tmpdir is an unsafe root, which

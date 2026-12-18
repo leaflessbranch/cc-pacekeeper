@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { hookContextWindowSize, parseHookStdin } from '../hook-io';
+import { emitAdditionalContext, hookContextWindowSize, parseHookStdin } from '../hook-io';
 
 describe('parseHookStdin', () => {
     test('empty and malformed input parse to {}', () => {
@@ -38,5 +38,27 @@ describe('hookContextWindowSize', () => {
         expect(odd.hook_event_name).toBe('Stop');
         expect(hookContextWindowSize(odd)).toBeUndefined();
         expect(hookContextWindowSize(parseHookStdin(JSON.stringify({ context_window: { context_window_size: -5 } })))).toBeUndefined();
+    });
+});
+
+describe('emitAdditionalContext', () => {
+    function emitted(text: string): string {
+        const chunks: string[] = [];
+        const original = process.stdout.write.bind(process.stdout);
+        process.stdout.write = ((chunk: string) => { chunks.push(String(chunk)); return true; }) as typeof process.stdout.write;
+        try { emitAdditionalContext('SessionStart', text); } finally { process.stdout.write = original; }
+        return JSON.parse(chunks.join('')).hookSpecificOutput.additionalContext as string;
+    }
+
+    test('text over 9,500 characters is cut at a line break and marked', () => {
+        const ctx = emitted('x\n'.repeat(8000));
+        expect(ctx.length).toBeLessThanOrEqual(9_500);
+        expect(ctx.endsWith('[pacekeeper: cut to fit the 10,000-character hook limit]')).toBe(true);
+        expect(ctx).toContain('x\n[pacekeeper: cut');
+    });
+
+    test('shorter text is written unchanged', () => {
+        const text = 'y'.repeat(9_000);
+        expect(emitted(text)).toBe(text);
     });
 });

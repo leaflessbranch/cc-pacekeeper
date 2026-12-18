@@ -134,7 +134,7 @@ describe('buildPostCompactContext', () => {
         });
         const out = buildPostCompactContext(CWD, CHECKPOINT_DIR, since, SID);
         expect(out.length).toBeLessThan(POST_COMPACT_BODY_CAP + 1000);
-        expect(out).toContain('truncated');
+        expect(out).toContain('shortened');
         expect(out).toContain(CHECKPOINT_DIR);
     });
 
@@ -149,7 +149,7 @@ describe('buildPostCompactContext', () => {
         }
         const out = buildPostCompactContext(CWD, CHECKPOINT_DIR, since, SID);
         expect(out.length).toBeLessThan(POST_COMPACT_BODY_CAP + 1000);
-        expect(out).toContain('truncated');
+        expect(out).toContain('shortened');
         expect(out).toContain('agent-19');
     });
 

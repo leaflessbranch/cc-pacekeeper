@@ -31,6 +31,7 @@ import { isAway, isOnline } from './presence';
 import { fetchUsageData, readUsageCacheFile } from './vendor/usage-fetch';
 import type { UsageData } from './vendor/usage-types';
 import { fetchAndCacheMaxInputTokens, readCachedMaxInputTokens } from './model-info';
+import { budgetMarkdown } from './checkpoint-view';
 import {
     effectivePause,
     formatPauseDirective,
@@ -933,10 +934,8 @@ export function buildPostCompactContext(
     const lines: string[] = [];
     if (ckpt) {
         const relPath = ckpt.path.startsWith(cwd) ? ckpt.path.slice(cwd.length + 1) : ckpt.path;
-        let body = ckpt.body;
-        if (body.length > bodyCap) {
-            body = `${body.slice(0, bodyCap)}\n\n[… truncated; full text in ${relPath}]`;
-        }
+        const view = budgetMarkdown(ckpt.body, bodyCap);
+        const body = view.shortened ? `${view.text}\n[shortened; full text in ${relPath}]` : view.text;
         lines.push(
             `🔁 Context was just compacted. The summary above is lossy; this is the checkpoint saved this session (lane ${laneOf(ckpt.frontmatter)}, ${agoLabel(ckpt.frontmatter.created_at, nowMs)}, ${relPath}):`,
             '',
