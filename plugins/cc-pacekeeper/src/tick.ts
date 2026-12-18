@@ -520,7 +520,8 @@ async function main(): Promise<void> {
                         // Harness registry first (survives /clear + resume); transcript scan as fallback.
                         legacyCron: keepaliveStateFromCrons(stdin.session_crons, KEEPALIVE_MARKER) ?? scanLegacyKeepaliveCron(stdin.transcript_path),
                         waiter: { command: waiterCommand(sessionId), description: WAITER_DESCRIPTION },
-                        cacheTtl: configuredCacheTtl(cwd)
+                        cacheTtl: configuredCacheTtl(cwd),
+                        unattended: isUnattended()
                     });
                     if (ka.directive) {
                         if (stopLines.length > 0) stopLines.push('');
@@ -546,6 +547,17 @@ async function main(): Promise<void> {
 function configuredCacheTtl(cwd: string) {
     const setting = readPromptCacheTtlSetting(getClaudeConfigDir(), process.env.CLAUDE_PROJECT_DIR ?? cwd);
     return mainCacheTtl(process.env, setting).ttl;
+}
+
+/**
+ * Claude Code sets CLAUDE_CODE_SESSION_ATTENDED on every hook: '1' in the
+ * terminal, the desktop app and VS Code, '0' in `claude -p` and SDK runs, set
+ * afresh for a run started inside another session. Undocumented (observed on
+ * 2.1.345 to 2.1.352; the app and VS Code through their entrypoint names), so
+ * only an explicit '0' counts: without it keepalive works as if attended.
+ */
+function isUnattended(): boolean {
+    return process.env.CLAUDE_CODE_SESSION_ATTENDED === '0';
 }
 
 /**
@@ -596,7 +608,8 @@ function keepaliveTurnGuidance(stdin: HookStdin, cfg: ReturnType<typeof loadConf
             waiterAlive: isWaiterAlive(sessionId),
             legacyCron: legacy,
             waiter: { command: waiterCommand(sessionId), description: WAITER_DESCRIPTION },
-            cacheTtl: configuredCacheTtl(cwd)
+            cacheTtl: configuredCacheTtl(cwd),
+            unattended: isUnattended()
         });
         if (ka.directive) {
             lines.push(ka.directive);
