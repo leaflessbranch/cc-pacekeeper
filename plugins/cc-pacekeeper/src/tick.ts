@@ -91,9 +91,9 @@ async function main(): Promise<void> {
     const agentType = stdin.agent_type;
 
     // SessionEnd has a 1.5 s budget that a hook's own timeout does not raise,
-    // so it returns before any config, usage, git or session-state work.
+    // so it returns before any usage, git or session-state work. The one config
+    // read (for the denylist) creates nothing and costs about one file read.
     if (event === 'SessionEnd') {
-        // loadConfig only reads: it creates nothing and costs about one file read.
         if (agentId === undefined && stdin.reason === 'clear' && !isProjectDenied(cwd, loadConfig())) {
             recordClear({ pid: process.env.CLAUDE_PID, sessionId: stdin.session_id ?? '', at: Date.now() });
         }
@@ -858,7 +858,9 @@ function firstGoalLine(body: string): string | undefined {
     const goalMatch = /(^|\n)## Goal\s*\n([\s\S]*?)(?=\n## |\n*$)/.exec(body);
     if (!goalMatch) return undefined;
     const goal = (goalMatch[2] ?? '').trim();
-    return goal ? goal.split('\n')[0] : undefined;
+    const first = goal.split('\n')[0] ?? '';
+    // A very long goal must not push out the "run resume" line.
+    return first ? (first.length > 300 ? `${first.slice(0, 300 - 7)}[…cut]` : first) : undefined;
 }
 
 function ageLabel(createdAt: string): string {

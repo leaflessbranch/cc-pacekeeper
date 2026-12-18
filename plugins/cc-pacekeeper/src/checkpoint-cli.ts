@@ -275,6 +275,11 @@ function resolveTarget(selector: string | undefined, active: Checkpoint[]): Chec
         process.stdout.write('\nRe-run with a lane name or index, e.g. `resume <name>` or `resume 2`.\n');
         return null;
     }
+    // An exact lane name wins over an index: a lane may be named "2" or "4821".
+    // A raw branch name (e.g. "feat/x") is sanitized to match its lane.
+    const lane = sanitizeLaneName(selector);
+    const found = active.find(c => laneOf(c.frontmatter) === lane);
+    if (found) return found;
     const n = parseInt(selector, 10);
     if (!Number.isNaN(n) && String(n) === selector) {
         if (n < 1 || n > active.length) {
@@ -283,14 +288,8 @@ function resolveTarget(selector: string | undefined, active: Checkpoint[]): Chec
         }
         return active[n - 1]!;
     }
-    // Sanitize the selector so a raw branch name (e.g. "feat/x") matches its lane.
-    const lane = sanitizeLaneName(selector);
-    const found = active.find(c => laneOf(c.frontmatter) === lane);
-    if (!found) {
-        process.stdout.write(`No active checkpoint in lane "${lane}". Use \`list\` to see available lanes.\n`);
-        return null;
-    }
-    return found;
+    process.stdout.write(`No active checkpoint in lane "${lane}". Use \`list\` to see available lanes.\n`);
+    return null;
 }
 
 function printOrientation(ckpt: Checkpoint, budget: number): void {
@@ -381,14 +380,20 @@ export function verbResume(args: Args, cwd: string, cfg: ReturnType<typeof loadC
     // one with a transcript (see verbSave).
     const sidFlag = sessionIdFlagOf(args);
     const sessionId = sidFlag && transcriptPathForSession(sidFlag) ? sidFlag : undefined;
-    const moved = archiveCheckpoint(ckpt, 'resumed', cwd, cfg.checkpoint_dir_name, {
-        resumed_at: new Date().toISOString(),
-        ...(sessionId ? { resumed_by_session: sessionId } : {})
-    });
+    let moved: string | null = null;
+    try {
+        moved = archiveCheckpoint(ckpt, 'resumed', cwd, cfg.checkpoint_dir_name, {
+            resumed_at: new Date().toISOString(),
+            ...(sessionId ? { resumed_by_session: sessionId } : {})
+        });
+    } catch { /* reported below */ }
     // The File: line names where the file is now, not where it was.
     printOrientation(moved ? { ...ckpt, path: moved } : ckpt, cfg.checkpoint.resume_budget_chars);
     if (moved) {
         process.stdout.write(`\nCheckpoint marked resumed and moved to: ${moved}\n`);
+    } else {
+        process.stdout.write(`\nThis checkpoint could not be archived and is still active: ${ckpt.path}\n`);
+        process.exitCode = 1;
     }
 
     if (args.flags.worktree === true) {
@@ -399,10 +404,10 @@ export function verbResume(args: Args, cwd: string, cfg: ReturnType<typeof loadC
 export function verbDiscard(args: Args, cwd: string, cfg: ReturnType<typeof loadConfig>): void {
     const reason = typeof args.flags.reason === 'string' ? args.flags.reason : '(no reason given)';
     const active = listActive(cwd, cfg.checkpoint_dir_name);
-    // Discard has always defaulted to the newest active (index 1) rather than
-    // requiring a selector; preserve that when nothing is given.
-    const selector = args.positional[0] ?? (active.length > 0 ? '1' : undefined);
-    const ckpt = resolveTarget(selector, active);
+    // Discard has always defaulted to the newest active rather than requiring a
+    // selector; preserve that when nothing is given (not as index "1": a lane
+    // may be named that).
+    const ckpt = args.positional[0] === undefined && active.length > 0 ? active[0]! : resolveTarget(args.positional[0], active);
     if (!ckpt) { process.exitCode = active.length === 0 ? 0 : 1; return; }
     const moved = archiveCheckpoint(ckpt, 'superseded', cwd, cfg.checkpoint_dir_name, { discard_reason: reason });
     process.stdout.write(moved ? `Discarded → ${moved}\n` : 'Discard failed.\n');

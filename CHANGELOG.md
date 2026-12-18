@@ -38,6 +38,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Fixed: a branch named `4821`, `true` or `null` crashed list, save, resume and
   peek; such names are now quoted when written and read back as text.
 - `resume` prints the path the checkpoint was moved to on its `File:` line.
+- Fixed: an exact lane name wins over a list index in `resume`, `peek` and
+  `discard`, so a lane named `2` or `4821` is found instead of resuming the
+  second checkpoint or reporting an index out of range. Bare `discard` still
+  takes the newest.
+- `resume` that cannot archive the checkpoint now still prints it, says it is
+  still active, and exits non-zero.
+- The startup banner's `Goal:` line is cut at 300 characters, so a long goal
+  no longer pushes out the line telling you to run `resume`.
 - The checkpoint skill's save rules (do not connect what the session did not
   connect; mark only what no tool result showed as unverified).
 

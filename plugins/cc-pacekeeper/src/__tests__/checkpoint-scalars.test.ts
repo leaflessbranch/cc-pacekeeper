@@ -5,8 +5,8 @@ import * as path from 'path';
 
 import { laneOf, listActive, listArchive, saveCheckpoint } from '../checkpoint';
 import { DEFAULT_CONFIG } from '../config';
-import { parseArgs, verbList, verbPeek, verbResume } from '../checkpoint-cli';
-import { buildSessionStartContext } from '../tick';
+import { parseArgs, verbDiscard, verbList, verbPeek, verbResume } from '../checkpoint-cli';
+import { buildClearContext, buildSessionStartContext } from '../tick';
 
 const DIR = '.claude-checkpoints';
 let CWD = '';
@@ -56,4 +56,104 @@ describe('branch names that read as another YAML type', () => {
             expect(listArchive(CWD, DIR).length).toBeGreaterThan(0);
         });
     }
+});
+
+describe('an exact lane name wins over a list index', () => {
+    /** Lanes saved oldest first, with mtimes set so the list order is the reverse. */
+    function lanes(names: string[]): void {
+        names.forEach((name, i) => {
+            const saved = saveCheckpoint({ cwd: CWD, checkpointDirName: DIR, frontmatter: { name, session_id: `sid-${name}` }, body: `## Goal\nGoal ${name}\n\n## Next\nNEXT-${name}\n` });
+            const t = new Date(Date.now() - (names.length - i) * 60_000);
+            fs.utimesSync(saved.path, t, t);
+        });
+    }
+    const active = () => listActive(CWD, DIR).map(c => laneOf(c.frontmatter));
+
+    test('resume 2 resumes lane "2", not the second in the list', () => {
+        lanes(['2', 'hotfix', 'main']);
+        expect(active()).toEqual(['main', 'hotfix', '2']);
+        const out = capture(() => verbResume(parseArgs(['resume', '2']), CWD, DEFAULT_CONFIG));
+        expect(out).toContain('NEXT-2');
+        expect(active().sort()).toEqual(['hotfix', 'main']);
+    });
+
+    test('peek 2 shows lane "2" and archives nothing', () => {
+        lanes(['2', 'hotfix', 'main']);
+        expect(capture(() => verbPeek(parseArgs(['peek', '2']), CWD, DEFAULT_CONFIG))).toContain('NEXT-2');
+        expect(active()).toHaveLength(3);
+    });
+
+    test('discard 2 discards lane "2"; bare discard still takes the newest', () => {
+        lanes(['2', 'hotfix', 'main']);
+        capture(() => verbDiscard(parseArgs(['discard', '2']), CWD, DEFAULT_CONFIG));
+        expect(active().sort()).toEqual(['hotfix', 'main']);
+        capture(() => verbDiscard(parseArgs(['discard']), CWD, DEFAULT_CONFIG));
+        expect(active()).toEqual(['hotfix']);
+    });
+
+    test('bare discard takes the newest even when a lane is named "1"', () => {
+        lanes(['1', 'hotfix', 'main']);
+        capture(() => verbDiscard(parseArgs(['discard']), CWD, DEFAULT_CONFIG));
+        expect(active().sort()).toEqual(['1', 'hotfix']);
+    });
+
+    test('lane "4821" is found, not reported as an index out of range', () => {
+        lanes(['4821', 'main']);
+        const out = capture(() => verbPeek(parseArgs(['peek', '4821']), CWD, DEFAULT_CONFIG));
+        expect(out).toContain('NEXT-4821');
+        expect(out).not.toContain('out of range');
+    });
+
+    test('a plain index still works when no lane has that name', () => {
+        lanes(['alpha', 'beta', 'gamma']);
+        expect(active()).toEqual(['gamma', 'beta', 'alpha']);
+        expect(capture(() => verbPeek(parseArgs(['peek', '2']), CWD, DEFAULT_CONFIG))).toContain('NEXT-beta');
+        expect(capture(() => verbPeek(parseArgs(['peek', '9']), CWD, DEFAULT_CONFIG))).toContain('out of range');
+    });
+
+    test('the command in the /clear directive resumes the cleared session\'s numeric lane', () => {
+        lanes(['2', 'hotfix', 'main']);
+        const directive = buildClearContext(CWD, DIR, 'sid-2', Date.now());
+        const cmd = /`pacekeeper-checkpoint (resume [^`]*)`/.exec(directive)![1]!;
+        expect(cmd).toStartWith('resume 2 ');
+        const out = capture(() => verbResume(parseArgs(cmd.split(' ').map(a => a.replace(/^"\$CLAUDE_CODE_SESSION_ID"$/, 'sid-2'))), CWD, DEFAULT_CONFIG));
+        expect(out).toContain('NEXT-2');
+        expect(active().sort()).toEqual(['hotfix', 'main']);
+    });
+});
+
+describe('resume when the checkpoint cannot be archived', () => {
+    test('prints the view with the original path, says it is still active, exits non-zero', () => {
+        saveCheckpoint({ cwd: CWD, checkpointDirName: DIR, frontmatter: { name: 'lane' }, body: '## Goal\nG\n\n## Next\nNEXT-X\n' });
+        const original = listActive(CWD, DIR)[0]!.path;
+        // A file where the archive directory should be: creating it fails.
+        fs.writeFileSync(path.join(CWD, DIR, 'archive'), 'not a directory');
+        process.exitCode = 0;
+        const out = capture(() => verbResume(parseArgs(['resume', 'lane']), CWD, DEFAULT_CONFIG));
+        const code = process.exitCode as number;
+        process.exitCode = 0;
+        expect(out).toContain('NEXT-X');
+        expect(out).toContain(`File: ${original}`);
+        expect(out).toContain('could not be archived and is still active');
+        expect(code).toBe(1);
+        expect(fs.existsSync(original)).toBe(true);
+    });
+
+    test('a read-only checkpoint directory (archive dir cannot be created) is reported the same way', () => {
+        if (process.getuid?.() === 0) return; // root ignores directory modes
+        saveCheckpoint({ cwd: CWD, checkpointDirName: DIR, frontmatter: { name: 'lane' }, body: '## Goal\nG\n\n## Next\nNEXT-X\n' });
+        const dir = path.join(CWD, DIR);
+        fs.chmodSync(dir, 0o555);
+        try {
+            process.exitCode = 0;
+            const out = capture(() => verbResume(parseArgs(['resume', 'lane']), CWD, DEFAULT_CONFIG));
+            const code = process.exitCode as number;
+            process.exitCode = 0;
+            expect(out).toContain('NEXT-X');
+            expect(out).toContain('could not be archived and is still active');
+            expect(code).toBe(1);
+        } finally {
+            fs.chmodSync(dir, 0o755);
+        }
+    });
 });
