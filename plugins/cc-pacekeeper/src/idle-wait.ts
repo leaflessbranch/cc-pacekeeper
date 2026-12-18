@@ -4,7 +4,7 @@ import * as path from 'path';
 import { bootstrapConfigIfMissing, loadConfig, type Config } from './config';
 import { recordCrash } from './crash-log';
 import { KEEPALIVE_MARKER } from './keepalive';
-import { getSessionEntry } from './session-state';
+import { getAllSessionEntries } from './session-state';
 import { stateDir } from './state';
 
 /**
@@ -59,8 +59,36 @@ const WAKE_RE = new RegExp(
     + '(?:(?!</task-notification>)[\\s\\S])*</task-notification>\\s*$'
 );
 
+// Any lone task notification, capturing its output file.
+const LONE_NOTE_RE = /^\s*<task-notification>((?:(?!<\/task-notification>)[\s\S])*)<\/task-notification>\s*$/;
+const OUTPUT_FILE_RE = /<output-file>([^<]+)<\/output-file>/;
+
+/**
+ * Whether the prompt is exactly one completion notification of our waiter.
+ * Recognised by the description Claude was told to give it, or, when Claude
+ * reworded that description, by the task's output: the waiter prints one line
+ * starting with the marker and nothing else. Without the fallback a reworded
+ * description turns every wake into user activity, which resets the idle
+ * anchor so keepalive never gives up while the user is away.
+ */
 export function isKeepaliveWakeNotification(prompt: string | undefined): boolean {
-    return prompt !== undefined && WAKE_RE.test(prompt);
+    if (prompt === undefined) return false;
+    if (WAKE_RE.test(prompt)) return true;
+    const file = OUTPUT_FILE_RE.exec(LONE_NOTE_RE.exec(prompt)?.[1] ?? '')?.[1]?.trim();
+    if (!file || !path.isAbsolute(file)) return false;
+    try {
+        const fd = fs.openSync(file, 'r');
+        try {
+            const buf = Buffer.alloc(512);
+            const n = fs.readSync(fd, buf, 0, buf.length, 0);
+            const lines = buf.subarray(0, n).toString('utf8').split('\n').filter(l => l.trim() !== '');
+            return lines.length === 1 && lines[0]!.startsWith(KEEPALIVE_MARKER);
+        } finally {
+            fs.closeSync(fd);
+        }
+    } catch {
+        return false;
+    }
 }
 
 export type WaiterStep = { kind: 'wait' } | { kind: 'done'; reason: string };
@@ -75,7 +103,11 @@ export function waiterStep(args: {
     const { cfg, nowMs, startedAt, lastEventAt } = args;
     if (!args.parentAlive) return { kind: 'done', reason: 'owning Claude process exited' };
     if (!cfg.keepalive.enabled) return { kind: 'done', reason: 'keepalive disabled in config' };
-    if (nowMs - startedAt >= cfg.keepalive.max_idle_hours * 3600_000) {
+    // Lifetime cap only while the hooks have never stamped the session: with
+    // an entry the idle exit comes first, and the keepalive turn's own idle
+    // anchor gives up after max_idle_hours. Capping an active session's waiter
+    // would wake a user who is working.
+    if (lastEventAt === undefined && nowMs - startedAt >= cfg.keepalive.max_idle_hours * 3600_000) {
         return { kind: 'done', reason: `waiter reached max_idle_hours (${cfg.keepalive.max_idle_hours}h)` };
     }
     if (lastEventAt === undefined) return { kind: 'wait' };
@@ -84,6 +116,20 @@ export function waiterStep(args: {
         return { kind: 'done', reason: `session idle ${Math.floor(idleMs / 60_000)}m` };
     }
     return { kind: 'wait' };
+}
+
+/**
+ * The session's latest activity: its main-thread entry or any subagent's
+ * (`sid:agentId`, see stateKey). While a foreground subagent works the main
+ * thread fires no hooks, so its entry alone would read as idle.
+ */
+export function latestActivityAt(state: Record<string, { lastEventAt: number }>, sessionId: string): number | undefined {
+    let latest: number | undefined;
+    for (const [key, entry] of Object.entries(state)) {
+        if (key !== sessionId && !key.startsWith(`${sessionId}:`)) continue;
+        if (latest === undefined || entry.lastEventAt > latest) latest = entry.lastEventAt;
+    }
+    return latest;
 }
 
 // ── Registry: one file per session, `{ pid, startedAt }`. Files are the
@@ -174,7 +220,7 @@ async function main(): Promise<void> {
             cfg: loadConfig(),
             nowMs: Date.now(),
             startedAt,
-            lastEventAt: getSessionEntry(sessionId)?.lastEventAt,
+            lastEventAt: latestActivityAt(getAllSessionEntries(), sessionId),
             parentAlive: parentAlive()
         });
         if (step.kind === 'done') {
