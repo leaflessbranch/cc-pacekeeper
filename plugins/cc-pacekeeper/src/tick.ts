@@ -70,6 +70,9 @@ function promptStartsWithMarker(prompt: string | undefined, marker: string): boo
     return (prompt ?? '').trimStart().startsWith(marker);
 }
 
+/** One line, on the tick where a session's window switches from ~367K to ~967K. */
+const WINDOW_RAISED_NOTE = '[pacekeeper] Context passed 400K without compacting, so this session is on a larger window: ctx is now measured against ~967K. A context-critical notice sent earlier no longer applies.';
+
 async function main(): Promise<void> {
     const stdin = await readStdinJson();
     const event = stdin.hook_event_name ?? '';
@@ -159,53 +162,63 @@ async function main(): Promise<void> {
     //    calls are a once-per-model context-window fetch on cache-miss (below)
     //    and, on SessionStart, a usage refetch when the cache is detectably
     //    stale (further below). ──
-    const rawCtx = stdin.transcript_path ? readContextTokens(stdin.transcript_path) : null;
-    // Claude Code fires SessionStart(compact) before it flushes the
-    // compact_boundary line (observed ~200 ms early). Until the boundary is the
-    // newest entry, the transcript still describes the discarded conversation,
-    // so on a compact start anything but a boundary reading is unknown.
-    const ctxTokens = isCompactStart && !rawCtx?.fromCompactBoundary ? null : rawCtx;
-    const model = stdin.model
-        ?? ctxTokens?.model
-        ?? (stdin.transcript_path ? readMostRecentModel(stdin.transcript_path) : null)
-        ?? undefined;
+    // A subagent hook's transcript_path is the PARENT's, so the parent's
+    // context is not the subagent's: agent ticks carry no ctx reading, and the
+    // window code below (model fetch, the 400K raise memory) is main-thread only.
+    let model: string | undefined;
+    let ctxPct: number | null = null;
+    let windowRaisedNote: string | null = null;
+    if (isMainThread) {
+        const rawCtx = stdin.transcript_path ? readContextTokens(stdin.transcript_path) : null;
+        // Claude Code fires SessionStart(compact) before it flushes the
+        // compact_boundary line (observed ~200 ms early). Until the boundary is the
+        // newest entry, the transcript still describes the discarded conversation,
+        // so on a compact start anything but a boundary reading is unknown.
+        const ctxTokens = isCompactStart && !rawCtx?.fromCompactBoundary ? null : rawCtx;
+        model = stdin.model
+            ?? ctxTokens?.model
+            ?? (stdin.transcript_path ? readMostRecentModel(stdin.transcript_path) : null)
+            ?? undefined;
 
-    // If we have a model id but no cached max_input_tokens yet, fetch it now so
-    // this tick reports an accurate context %. One accurate tick beats one wrong
-    // one, and the fetch happens at most once per model (the cache is eternal).
-    // This must run for every event, not just SessionStart: a model first seen
-    // mid-session (a model switch, or a resume/compact SessionStart that omits
-    // `model`) would otherwise stay on the 200k fallback for the rest of the
-    // session. The PostToolUse refresh also populates this cache in the
-    // background, but this guarantees correctness on the very next tick.
-    // The harness-reported window (tool/Stop hooks), else the last one it
-    // reported for this session and model.
-    const reportedWindow = hookContextWindowSize(stdin);
-    const storedWindow = sessionEntry.harnessContextWindow;
-    const harnessWindow = reportedWindow
-        ?? (model && storedWindow?.model === model ? storedWindow.size : undefined);
-    if (model && reportedWindow !== undefined
-        && (storedWindow?.model !== model || storedWindow.size !== reportedWindow)) {
-        updateSession(key, nowMs, { harnessContextWindow: { model, size: reportedWindow } });
-    }
-    if (model && harnessWindow === undefined && readCachedMaxInputTokens(model) === null) {
-        try { await fetchAndCacheMaxInputTokens(model); } catch { /* fall through to 200k */ }
-    }
+        // If we have a model id but no cached max_input_tokens yet, fetch it now so
+        // this tick reports an accurate context %. One accurate tick beats one wrong
+        // one, and the fetch happens at most once per model (the cache is eternal).
+        // This must run for every event, not just SessionStart: a model first seen
+        // mid-session (a model switch, or a resume/compact SessionStart that omits
+        // `model`) would otherwise stay on the 200k fallback for the rest of the
+        // session. The PostToolUse refresh also populates this cache in the
+        // background, but this guarantees correctness on the very next tick.
+        // The harness-reported window (tool/Stop hooks), else the last one it
+        // reported for this session and model.
+        const reportedWindow = hookContextWindowSize(stdin);
+        const storedWindow = sessionEntry.harnessContextWindow;
+        const harnessWindow = reportedWindow
+            ?? (model && storedWindow?.model === model ? storedWindow.size : undefined);
+        if (model && reportedWindow !== undefined
+            && (storedWindow?.model !== model || storedWindow.size !== reportedWindow)) {
+            updateSession(key, nowMs, { harnessContextWindow: { model, size: reportedWindow } });
+        }
+        if (model && harnessWindow === undefined && readCachedMaxInputTokens(model) === null) {
+            try { await fetchAndCacheMaxInputTokens(model); } catch { /* fall through to 200k */ }
+        }
 
-    // Claude Code's `auto` window on a native-1M model is 400K (2.1.334+), but
-    // some sessions on auto still run to 1M (a resume already past 400K, a
-    // scheduled task, an older Claude Code, a size the hook cannot see). A
-    // reading past 400K with no compaction proves it. The session remembers
-    // that for its model until it compacts, so a reading that later dips under
-    // 400K without a compaction does not flip the meter back.
-    const modelKey = model ? canonicalModelId(model) : undefined;
-    const wasRaised = modelKey !== undefined && sessionEntry.autoWindowRaised === modelKey
-        && !isCompactStart && ctxTokens?.fromCompactBoundary !== true;
-    const sessionWindow = resolveSessionWindow(model, cfg.context_window_size, harnessWindow, ctxTokens, wasRaised, process.env.CLAUDE_PROJECT_DIR ?? cwd);
-    const raisedFor = sessionWindow.raised ? modelKey : undefined;
-    if (sessionEntry.autoWindowRaised !== raisedFor) updateSession(key, nowMs, { autoWindowRaised: raisedFor });
-    const usableWindow = sessionWindow.tokens;
-    const ctxPct = ctxTokens ? contextPercent(ctxTokens.contextLength, usableWindow) : null;
+        // Claude Code's `auto` window on a native-1M model is 400K (2.1.334+), but
+        // some sessions on auto still run to 1M (a resume already past 400K, a
+        // scheduled task, an older Claude Code, a size the hook cannot see). A
+        // reading past 400K with no compaction proves it. The session remembers
+        // that for its model until it compacts, so a reading that later dips under
+        // 400K without a compaction does not flip the meter back.
+        const modelKey = model ? canonicalModelId(model) : undefined;
+        const wasRaised = modelKey !== undefined && sessionEntry.autoWindowRaised === modelKey
+            && !isCompactStart && ctxTokens?.fromCompactBoundary !== true;
+        const sessionWindow = resolveSessionWindow(model, cfg.context_window_size, harnessWindow, ctxTokens, wasRaised, process.env.CLAUDE_PROJECT_DIR ?? cwd);
+        const raisedFor = sessionWindow.raised ? modelKey : undefined;
+        if (sessionEntry.autoWindowRaised !== raisedFor) updateSession(key, nowMs, { autoWindowRaised: raisedFor });
+        // Once per raise: a critical notice sent on the 367K scale no longer holds.
+        if (raisedFor !== undefined && !wasRaised) windowRaisedNote = WINDOW_RAISED_NOTE;
+        const usableWindow = sessionWindow.tokens;
+        ctxPct = ctxTokens ? contextPercent(ctxTokens.contextLength, usableWindow) : null;
+    }
 
     let usage: UsageData | null = readUsageCacheFile({ verifyTokenHash: event === 'SessionStart' });
     if (event === 'SessionStart' && (usage === null || hasStaleReset(usage))) {
@@ -259,8 +272,9 @@ async function main(): Promise<void> {
             updateSession(key, nowMs, { ctxAutoSaveArmed: false });
         }
         if (ctxReading && ctxReading.level === 'critical' && !armed) {
-            // readAutoCompactEnabled() is an fs read; only on the rare tick
-            // that actually fires the directive.
+            // The window resolution above already reads the settings files on
+            // every main-thread tick; this call is one more read, on the rare
+            // tick that actually fires the directive.
             ctxAutoSaveDirective = formatCtxAutoSaveDirective(snap, {
                 mainThread: isMainThread,
                 autoCompact: readAutoCompactEnabled()
@@ -487,7 +501,7 @@ async function main(): Promise<void> {
         if (stopLines.length > 0) injection = stopLines.join('\n');
     }
 
-    const fullText = [sessionStartBlock, injection].filter(s => s && s.trim() !== '').join('\n\n');
+    const fullText = [sessionStartBlock, windowRaisedNote, injection].filter(s => s && s.trim() !== '').join('\n\n');
 
     if (fullText.trim() === '') {
         emitEmpty();
@@ -947,12 +961,8 @@ async function buildSubagentStartContext(
     touchSession(key, nowMs);
 
     const usage = readUsageCacheFile();
-    const ctxTokens = stdin.transcript_path ? readContextTokens(stdin.transcript_path) : null;
-    const model = stdin.model ?? ctxTokens?.model ?? (stdin.transcript_path ? readMostRecentModel(stdin.transcript_path) : null) ?? undefined;
-    const wasRaised = !!model && getSessionEntry(sessionId)?.autoWindowRaised === canonicalModelId(model);
-    const usableWindow = resolveSessionWindow(model, cfg.context_window_size, hookContextWindowSize(stdin), ctxTokens, wasRaised, process.env.CLAUDE_PROJECT_DIR ?? stdin.cwd).tokens;
-    const ctxPct = ctxTokens ? contextPercent(ctxTokens.contextLength, usableWindow) : null;
-    const snap = computeSnapshot({ contextPercent: ctxPct, usage }, cfg);
+    // The transcript_path of a subagent hook is the parent's: no ctx reading.
+    const snap = computeSnapshot({ contextPercent: null, usage }, cfg);
 
     const five = snap.readings.find(r => r.meter === 'five_hour');
     // A stale reading is the ENDED block's percent — treat as fresh-block 0.
