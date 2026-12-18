@@ -141,6 +141,17 @@ export const ONE_M_AUTOCOMPACT_TOKENS = 967_000;
 export const AUTO_400K_WINDOW_TOKENS = 400_000;
 export const AUTO_400K_COMPACT_TOKENS = 367_000;
 
+/** Compaction runs this far below the auto-compact window. Both documented
+ *  points agree: 400K -> ~367K and 1M -> ~967K (docs, model-config
+ *  § Compaction near 400K on a 1M model). The docs give no figure for other
+ *  sizes, so the same reserve is ASSUMED for every window set explicitly. */
+export const AUTOCOMPACT_RESERVE_TOKENS = 33_000;
+
+/** Where compaction runs for a window: the reserve below it. */
+function compactionPoint(window: number): number {
+    return window - AUTOCOMPACT_RESERVE_TOKENS;
+}
+
 /** A session seen above this many tokens without compacting is not on a 400K
  *  window, whatever the defaults say (docs list cases that run past 400K on
  *  auto: a resumed conversation already past 400K, scheduled tasks, versions
@@ -317,8 +328,8 @@ export interface AutoCompactOpts {
  * 100% exactly when compaction is due, matching Claude Code's own meter.
  * Precedence mirrors Claude Code: CLAUDE_CODE_AUTO_COMPACT_WINDOW → the
  * model's `modelSettings` entry → the top-level `autoCompactWindow` user
- * setting → `auto`. Overrides are clamped to [100K, 1M] as Claude Code clamps
- * them, then capped at the window.
+ * setting → `auto`. A window set explicitly is clamped to [100K, 1M], capped at the
+ * model's window, and compacts AUTOCOMPACT_RESERVE_TOKENS below that.
  *
  * `auto` is the model default: ~367K on a current native-1M model (400K
  * window, Claude Code 2.1.334+), unless this session has already run past
@@ -337,11 +348,11 @@ export function autoCompactWindow(
     opts: AutoCompactOpts = {}
 ): { tokens: number; source: AutoCompactSource } {
     const fromEnv = parseWindowEnv(env.CLAUDE_CODE_AUTO_COMPACT_WINDOW);
-    if (fromEnv !== null) return { tokens: Math.min(clampAutoCompact(fromEnv), maxTokens), source: 'env' };
+    if (fromEnv !== null) return { tokens: compactionPoint(Math.min(clampAutoCompact(fromEnv), maxTokens)), source: 'env' };
     const perModel = opts.modelSetting !== undefined ? opts.modelSetting : readModelAutoCompactSetting(opts.model);
-    if (typeof perModel === 'number') return { tokens: Math.min(clampAutoCompact(perModel), maxTokens), source: 'model-settings' };
+    if (typeof perModel === 'number') return { tokens: compactionPoint(Math.min(clampAutoCompact(perModel), maxTokens)), source: 'model-settings' };
     // A per-model "auto" beats the top-level key in the same file.
-    if (perModel !== 'auto' && settingsWindow !== null) return { tokens: Math.min(clampAutoCompact(settingsWindow), maxTokens), source: 'settings' };
+    if (perModel !== 'auto' && settingsWindow !== null) return { tokens: compactionPoint(Math.min(clampAutoCompact(settingsWindow), maxTokens)), source: 'settings' };
     if (maxTokens >= 1_000_000) {
         if ((opts.autoCompact ?? true) && isNative1MModel(opts.model)) {
             return opts.raised
