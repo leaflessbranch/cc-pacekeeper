@@ -306,7 +306,9 @@ async function main(): Promise<void> {
             // that actually fires the directive.
             ctxAutoSaveDirective = formatCtxAutoSaveDirective(snap, {
                 mainThread: isMainThread,
-                autoCompact: readAutoCompactEnabled(process.env.CLAUDE_PROJECT_DIR ?? cwd)
+                autoCompact: readAutoCompactEnabled(process.env.CLAUDE_PROJECT_DIR ?? cwd),
+                resumeMode: cfg.checkpoint.resume_mode,
+                resumeAfterClear: cfg.checkpoint.resume_after_clear
             });
             updateSession(key, nowMs, { ctxAutoSaveArmed: true });
         } else if (ctxReading && ctxReading.level !== 'warn' && ctxReading.level !== 'critical' && armed) {
@@ -1096,8 +1098,23 @@ function formatDispatchAdvisory(snap: Snapshot): string | null {
  * post-compaction SessionStart, and with auto-compaction off there is no
  * compaction to wait for — the session stops at the limit instead.
  */
-function formatCtxAutoSaveDirective(snap: Snapshot, opts: { mainThread: boolean; autoCompact: boolean }): string {
+export function formatCtxAutoSaveDirective(
+    snap: Snapshot,
+    opts: { mainThread: boolean; autoCompact: boolean; resumeMode?: 'compact' | 'clear'; resumeAfterClear?: boolean }
+): string {
     const status = formatStatusLine(snap);
+    if (opts.resumeMode === 'clear' && opts.mainThread && opts.autoCompact) {
+        const after = opts.resumeAfterClear
+            ? 'the fresh session is told to resume it'
+            : 'then they run /cc-pacekeeper:checkpoint resume in the fresh session';
+        return [
+            status,
+            '',
+            '🛑 Context window at critical — save now, do not ask: run /cc-pacekeeper:checkpoint save immediately.',
+            `Then finish only the step already in progress (start nothing new, dispatch no subagents), save again with what changed, and tell the user the checkpoint is ready and they can run /clear for a fresh session: ${after}.`,
+            'If the user keeps working instead, keep to small steps; Claude Code compacts at the limit as usual.'
+        ].join('\n');
+    }
     const tail = opts.autoCompact
         ? `, then continue on small steps until compaction runs.${opts.mainThread ? ' Do not start a new session for this: when Claude Code compacts, pacekeeper re-injects this checkpoint.' : ''}`
         : ', then start a fresh session from that checkpoint before the context limit — auto-compaction is off in this session, so the limit ends the session instead of compacting.';
