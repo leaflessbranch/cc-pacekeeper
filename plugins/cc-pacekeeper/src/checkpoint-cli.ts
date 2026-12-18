@@ -19,7 +19,7 @@ import {
     resolveLaneName,
     type Checkpoint
 } from './checkpoint';
-import { contextPercent, readContextTokens, resolveUsableContextWindow } from './ctx-tokens';
+import { contextPercent, readContextTokens, resolveSessionWindow } from './ctx-tokens';
 import { readUsageCacheFile } from './vendor/usage-fetch';
 import { projectRootFromTranscript, resolveProjectRoot, transcriptPathForSession, worktreeInfo } from './resolve-root';
 import { archiveHandoff, listHandoffs, writeHandoff } from './agent-budget';
@@ -106,12 +106,12 @@ async function readAllStdin(): Promise<string> {
     return raw;
 }
 
-function gatherMeters(transcriptPath: string | undefined, configWindowSize: number): Record<string, unknown> {
+function gatherMeters(transcriptPath: string | undefined, configWindowSize: number, projectDir: string): Record<string, unknown> {
     const usage = readUsageCacheFile();
     const ctx = transcriptPath ? readContextTokens(transcriptPath) : null;
     const meters: Record<string, unknown> = {};
     if (ctx) {
-        const usable = resolveUsableContextWindow(ctx.model, configWindowSize);
+        const usable = resolveSessionWindow(ctx.model, configWindowSize, undefined, ctx, false, projectDir).tokens;
         meters.context_pct = Math.round(contextPercent(ctx.contextLength, usable));
     }
     if (usage) {
@@ -199,7 +199,7 @@ export function verbSave(args: Args, cwd: string, cfg: ReturnType<typeof loadCon
             return;
         }
 
-        const meters = gatherMeters(transcriptPath, cfg.context_window_size);
+        const meters = gatherMeters(transcriptPath, cfg.context_window_size, cwd);
 
         const { path: written, supersededPaths } = saveCheckpoint({
             cwd,

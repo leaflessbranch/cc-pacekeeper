@@ -460,6 +460,24 @@ export function resolveAutoCompactWindow(
 }
 
 /**
+ * The window for one session reading. `wasRaised` is what the session
+ * remembered (see `autoWindowRaised` in session-state); a reading past 400K
+ * on the 400K default raises it now. `raised` is what to remember next.
+ */
+export function resolveSessionWindow(
+    model: string | undefined,
+    configOverride: number | undefined,
+    harnessWindow: number | undefined,
+    ctx: ContextTokens | null,
+    wasRaised: boolean,
+    projectDir?: string
+): { tokens: number; source: AutoCompactSource; raised: boolean } {
+    let w = resolveAutoCompactWindow(model, configOverride, harnessWindow, { raised: wasRaised, projectDir });
+    if (exceeds400kAuto(w.source, ctx)) w = resolveAutoCompactWindow(model, configOverride, harnessWindow, { raised: true, projectDir });
+    return { ...w, raised: w.source === 'auto-raised' };
+}
+
+/**
  * True when a reading proves the session is not on a 400K window: the window
  * was resolved as `auto` 400K, yet the conversation holds more than 400K
  * tokens with no compaction since (a compact_boundary reading is post-compact

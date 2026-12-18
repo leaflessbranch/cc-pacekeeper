@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import { bootstrapConfigIfMissing, isProjectDenied, loadConfig, type Config } from './config';
-import { contextPercent, readAutoCompactEnabled, readContextTokens, readMostRecentModel, resolveUsableContextWindow } from './ctx-tokens';
+import { canonicalModelId, contextPercent, readAutoCompactEnabled, readContextTokens, readMostRecentModel, resolveSessionWindow } from './ctx-tokens';
 import { emitAdditionalContext, emitEmpty, hookContextWindowSize, readStdinJson, type HookStdin } from './hook-io';
 import { recordCrash } from './crash-log';
 import { lookupRoot } from './resolve-root';
@@ -192,7 +192,19 @@ async function main(): Promise<void> {
         try { await fetchAndCacheMaxInputTokens(model); } catch { /* fall through to 200k */ }
     }
 
-    const usableWindow = resolveUsableContextWindow(model, cfg.context_window_size, harnessWindow);
+    // Claude Code's `auto` window on a native-1M model is 400K (2.1.334+), but
+    // some sessions on auto still run to 1M (a resume already past 400K, a
+    // scheduled task, an older Claude Code, a size the hook cannot see). A
+    // reading past 400K with no compaction proves it. The session remembers
+    // that for its model until it compacts, so a reading that later dips under
+    // 400K without a compaction does not flip the meter back.
+    const modelKey = model ? canonicalModelId(model) : undefined;
+    const wasRaised = modelKey !== undefined && sessionEntry.autoWindowRaised === modelKey
+        && !isCompactStart && ctxTokens?.fromCompactBoundary !== true;
+    const sessionWindow = resolveSessionWindow(model, cfg.context_window_size, harnessWindow, ctxTokens, wasRaised, process.env.CLAUDE_PROJECT_DIR ?? cwd);
+    const raisedFor = sessionWindow.raised ? modelKey : undefined;
+    if (sessionEntry.autoWindowRaised !== raisedFor) updateSession(key, nowMs, { autoWindowRaised: raisedFor });
+    const usableWindow = sessionWindow.tokens;
     const ctxPct = ctxTokens ? contextPercent(ctxTokens.contextLength, usableWindow) : null;
 
     let usage: UsageData | null = readUsageCacheFile({ verifyTokenHash: event === 'SessionStart' });
@@ -937,7 +949,8 @@ async function buildSubagentStartContext(
     const usage = readUsageCacheFile();
     const ctxTokens = stdin.transcript_path ? readContextTokens(stdin.transcript_path) : null;
     const model = stdin.model ?? ctxTokens?.model ?? (stdin.transcript_path ? readMostRecentModel(stdin.transcript_path) : null) ?? undefined;
-    const usableWindow = resolveUsableContextWindow(model, cfg.context_window_size, hookContextWindowSize(stdin));
+    const wasRaised = !!model && getSessionEntry(sessionId)?.autoWindowRaised === canonicalModelId(model);
+    const usableWindow = resolveSessionWindow(model, cfg.context_window_size, hookContextWindowSize(stdin), ctxTokens, wasRaised, process.env.CLAUDE_PROJECT_DIR ?? stdin.cwd).tokens;
     const ctxPct = ctxTokens ? contextPercent(ctxTokens.contextLength, usableWindow) : null;
     const snap = computeSnapshot({ contextPercent: ctxPct, usage }, cfg);
 

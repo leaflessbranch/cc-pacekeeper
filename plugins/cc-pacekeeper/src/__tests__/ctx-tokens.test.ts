@@ -7,7 +7,7 @@ import {
     AUTO_400K_COMPACT_TOKENS, autoCompactWindow, canonicalModelId, contextPercent, exceeds400kAuto,
     isNative1MModel, ONE_M_AUTOCOMPACT_TOKENS, parsePctOverride, parseWindowEnv, parseWindowSetting,
     readAutoCompactEnabled, readContextTokens, readMostRecentModel, readWindowSetting,
-    resolveAutoCompactWindow, resolveUsableContextWindow, windowSettingsByScope
+    resolveAutoCompactWindow, resolveSessionWindow, resolveUsableContextWindow, windowSettingsByScope
 } from '../ctx-tokens';
 
 let TRANSCRIPT: string;
@@ -507,6 +507,19 @@ describe('400K auto default and per-model sizes', () => {
             .toEqual({ tokens: AUTO_400K_COMPACT_TOKENS, source: 'auto-400k' });
         expect(autoCompactWindow(1_000_000, { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '500k' }, 1_000_000, { model: 'claude-opus-5-5' }))
             .toEqual({ tokens: 467_000, source: 'env' });
+    });
+
+    test('resolveSessionWindow raises on a reading past 400K, keeps a remembered raise, and drops it when auto no longer applies', () => {
+        const ctx = (n: number, boundary = false) => ({ inputTotal: n, outputTotal: 0, cached: 0, contextLength: n, ...(boundary ? { fromCompactBoundary: true as const } : {}) });
+        const run = (c: ReturnType<typeof ctx> | null, wasRaised: boolean, model = 'claude-opus-5-5') => resolveSessionWindow(model, 200_000, 1_000_000, c, wasRaised);
+        expect(run(ctx(390_000), false)).toEqual({ tokens: AUTO_400K_COMPACT_TOKENS, source: 'auto-400k', raised: false });
+        expect(run(ctx(410_000), false)).toEqual({ tokens: ONE_M_AUTOCOMPACT_TOKENS, source: 'auto-raised', raised: true });
+        expect(run(ctx(390_000), true).raised).toBe(true);          // shrank without compacting
+        expect(run(null, true).raised).toBe(true);                  // no reading this tick
+        expect(run(ctx(410_000, true), false).raised).toBe(false);  // a post-compaction reading
+        expect(run(ctx(410_000), true, 'claude-opus-4-6')).toEqual({ tokens: ONE_M_AUTOCOMPACT_TOKENS, source: 'model-default', raised: false });
+        writeSettings({ modelSettings: { 'claude-opus-5-5': { autoCompactWindow: 500000 } } });
+        expect(run(ctx(410_000), true)).toEqual({ tokens: 467_000, source: 'settings', raised: false });
     });
 
     test('autoCompactEnabled false in settings keeps ~967k for a native-1M model', () => {

@@ -66,3 +66,50 @@ describe('harness-reported context window', () => {
         }
     });
 });
+
+/**
+ * Claude Code 2.1.334+: `auto` on a native-1M model is a 400K window that
+ * compacts at ~367K. A session read past 400K without compacting is on a
+ * larger window; it is remembered as such until it compacts.
+ */
+describe('400K auto default and the remembered raise', () => {
+    const MODEL = 'claude-opus-5-5';
+    const usage = (tokens: number): string => JSON.stringify({
+        type: 'assistant', message: { model: MODEL, usage: { input_tokens: tokens, output_tokens: 10 } }
+    }) + '\n';
+    const state = (home: string): Record<string, { autoWindowRaised?: string }> =>
+        JSON.parse(fs.readFileSync(path.join(home, '.cache', 'cc-pacekeeper', 'session-state.json'), 'utf8'));
+    const prompt = (home: string): string => tick(home, { hook_event_name: 'UserPromptSubmit', prompt: 'hello' });
+    const toolHook = (home: string, model: string): string =>
+        tick(home, { hook_event_name: 'PreToolUse', tool_name: 'Read', model, context_window: { context_window_size: 1_000_000 } });
+
+    test('measures against ~367K, switches to ~967K past 400K, keeps that through a dip, and drops it on compaction', () => {
+        const home = sandbox();
+        const transcript = path.join(home, 't.jsonl');
+        try {
+            fs.writeFileSync(transcript, usage(300_000));
+            toolHook(home, MODEL);
+            expect(prompt(home)).toContain('ctx 82%');            // 300K of 367K
+            expect(state(home)['win-1']!.autoWindowRaised).toBeUndefined();
+
+            fs.writeFileSync(transcript, usage(410_000));
+            expect(prompt(home)).toContain('ctx 42%');            // 410K of 967K
+            expect(state(home)['win-1']!.autoWindowRaised).toBe(MODEL);
+
+            fs.writeFileSync(transcript, usage(390_000));         // shrank without a compaction
+            expect(prompt(home)).toContain('ctx 40%');            // still 967K
+            // another spelling of the same model keeps the memory
+            toolHook(home, `${MODEL}[1m]`);
+            expect(state(home)['win-1']!.autoWindowRaised).toBe(MODEL);
+
+            fs.writeFileSync(transcript, usage(390_000) + JSON.stringify({ type: 'system', subtype: 'compact_boundary', compactMetadata: { postTokens: 30_000 } }) + '\n');
+            tick(home, { hook_event_name: 'SessionStart', source: 'compact', model: MODEL });
+            expect(state(home)['win-1']!.autoWindowRaised).toBeUndefined();
+            fs.appendFileSync(transcript, usage(100_000));
+            toolHook(home, MODEL);
+            expect(prompt(home)).toContain('ctx 27%');            // 100K of 367K again
+        } finally {
+            fs.rmSync(home, { recursive: true, force: true });
+        }
+    });
+});
