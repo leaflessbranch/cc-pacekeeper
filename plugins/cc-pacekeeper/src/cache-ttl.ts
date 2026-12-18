@@ -1,4 +1,5 @@
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 
 /**
@@ -31,11 +32,52 @@ export function mainCacheTtl(env: Record<string, string | undefined>, setting: '
     return { ttl: 'default', source: 'plan default' };
 }
 
-/** Claude Code's settings files, highest scope first: project local,
- * project, user. Managed settings are not read. */
+/**
+ * The repository root Claude Code keeps `settings.local.json` at (settings
+ * docs, "Where Claude Code keeps the local file", since 2.1.211): the
+ * directory holding `.git`, and for a linked worktree the main checkout's
+ * root. Found by walking up and reading `.git`, never by running git, so the
+ * hot path spawns nothing. Undefined outside a repository and when the root
+ * is the home directory (the docs keep the file with `.claude/settings.json`
+ * there).
+ */
+export function repoRootFor(dir: string): string | undefined {
+    let cur = path.resolve(dir);
+    for (let i = 0; i < 64; i++) {
+        const dotGit = path.join(cur, '.git');
+        let st: fs.Stats | undefined;
+        try { st = fs.statSync(dotGit); } catch { /* none here */ }
+        if (st) {
+            let root = cur;
+            if (st.isFile()) {
+                // A linked worktree: `gitdir: <main>/.git/worktrees/<name>`.
+                try {
+                    const m = /^gitdir:\s*(.+?)\s*$/m.exec(fs.readFileSync(dotGit, 'utf8'));
+                    const gitdir = m ? path.resolve(cur, m[1]!) : '';
+                    const wt = /^(.*)[\\/]\.git[\\/]worktrees[\\/][^\\/]+$/.exec(gitdir);
+                    if (wt) root = wt[1]!;
+                } catch { /* keep cur */ }
+            }
+            return root === os.homedir() ? undefined : root;
+        }
+        const parent = path.dirname(cur);
+        if (parent === cur) return undefined;
+        cur = parent;
+    }
+    return undefined;
+}
+
+/** Claude Code's settings files, highest scope first: the repository root's
+ * local file (see repoRootFor), the starting directory's local file (an
+ * earlier version's, still read, below the root's), the project's shared file,
+ * then the user's. Managed settings are not read. */
 export function settingsFiles(configDir: string, projectDir: string): string[] {
+    const root = repoRootFor(projectDir);
+    const local = path.join(projectDir, '.claude', 'settings.local.json');
+    const rootLocal = root !== undefined ? path.join(root, '.claude', 'settings.local.json') : undefined;
     return [
-        path.join(projectDir, '.claude', 'settings.local.json'),
+        ...(rootLocal !== undefined && rootLocal !== local ? [rootLocal] : []),
+        local,
         path.join(projectDir, '.claude', 'settings.json'),
         path.join(configDir, 'settings.json')
     ];

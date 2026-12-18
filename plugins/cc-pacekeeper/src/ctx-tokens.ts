@@ -3,7 +3,7 @@ import * as path from 'path';
 import { z } from 'zod';
 import { DEFAULT_CONTEXT_WINDOW_SIZE, getContextConfig } from './vendor/model-context';
 import { getClaudeConfigDir } from './vendor/claude-config-dir';
-import { settingsFiles } from './cache-ttl';
+import { readSettingFromScopes, settingsFiles } from './cache-ttl';
 import { readCachedMaxInputTokens } from './model-info';
 
 /**
@@ -170,8 +170,9 @@ export function parsePctOverride(raw: unknown): number | null {
  *  to a claude.ai account). */
 export const AUTO_400K_RAISED_ABOVE_TOKENS = AUTO_400K_WINDOW_TOKENS;
 
-/** Claude Code clamps the auto-compact window to this range (docs,
- *  settings-reference: "number of tokens, from 100000 to 1000000"). */
+/** The range the auto-compact window is clamped to: the docs say it is "at
+ *  least 100000" (settings-reference, model-config); the upper bound is ours,
+ *  the largest window there is. */
 const AUTO_COMPACT_MIN_TOKENS = 100_000;
 const AUTO_COMPACT_MAX_TOKENS = 1_000_000;
 
@@ -320,20 +321,24 @@ export function isNative1MModel(model: string | undefined): boolean {
     }
 }
 
+/** An on/off env var as the docs define it: `1`, `true`, `yes` or `on`, in any casing, is on. */
+function envOn(raw: string | undefined): boolean {
+    return raw !== undefined && ['1', 'true', 'yes', 'on'].includes(raw.trim().toLowerCase());
+}
+
 /**
  * Whether Claude Code compacts automatically at all: off via the
- * `DISABLE_AUTO_COMPACT` env var or `autoCompactEnabled: false` in the user
- * settings.json. With it off a session stops at the context limit instead of
+ * `DISABLE_AUTO_COMPACT` or `DISABLE_COMPACT` env var (env-vars; the latter
+ * disables all compaction), or `autoCompactEnabled: false` in a settings file
+ * (valid in any: the highest of project local, project and user that sets it
+ * decides). With it off a session stops at the context limit instead of
  * compacting, so directives that promise a compaction must not be emitted.
  * Anything unreadable means "on", the default.
  */
-export function readAutoCompactEnabled(): boolean {
+export function readAutoCompactEnabled(projectDir: string = process.env.CLAUDE_PROJECT_DIR ?? process.cwd()): boolean {
     try {
-        const disable = process.env.DISABLE_AUTO_COMPACT;
-        if (disable === '1' || disable?.toLowerCase() === 'true') return false;
-        const raw = fs.readFileSync(path.join(getClaudeConfigDir(), 'settings.json'), 'utf8');
-        const parsed = JSON.parse(raw) as { autoCompactEnabled?: unknown };
-        return parsed.autoCompactEnabled !== false;
+        if (envOn(process.env.DISABLE_AUTO_COMPACT) || envOn(process.env.DISABLE_COMPACT)) return false;
+        return readSettingFromScopes(getClaudeConfigDir(), projectDir, 'autoCompactEnabled', v => typeof v === 'boolean' ? v : null) !== false;
     } catch {
         return true;
     }
@@ -355,7 +360,8 @@ export interface AutoCompactOpts {
 /**
  * The token count at which Claude Code compacts a conversation on a model
  * whose window is `maxTokens`. This is the ctx% denominator: the meter reads
- * 100% exactly when compaction is due, matching Claude Code's own meter.
+ * 100% when compaction is due, as far as the documented points and the
+ * assumptions below go (see AUTOCOMPACT_RESERVE_TOKENS).
  * The window, in Claude Code's order: CLAUDE_CODE_AUTO_COMPACT_WINDOW, then
  * the settings files (`settingsWindow`; undefined reads them, see
  * readWindowSetting), then `auto`. A window set explicitly is clamped to
@@ -365,8 +371,10 @@ export interface AutoCompactOpts {
  * `auto` is the model default: ~367K on a current native-1M model (400K
  * window, Claude Code 2.1.334+), unless this session has already run past
  * 400K without compacting (`raised`), or auto-compaction is off; ~967K for
- * any other 1M window or when CLAUDE_AUTOCOMPACT_PCT_OVERRIDE is set (it
- * "makes the default window 1M"); the full window otherwise.
+ * any other 1M window, or when CLAUDE_AUTOCOMPACT_PCT_OVERRIDE is set
+ * outside a cloud session (it "makes the default window 1M"); 33K below the
+ * window for other models, which is their full window when auto-compaction
+ * is off.
  *
  * Historical note: until 0.10 the denominator was 0.8 × window (ccstatusline's
  * "usable" ratio). On 1M models that reported ~95% at a real 760K, ~200K short
@@ -381,6 +389,9 @@ export function autoCompactWindow(
 ): { tokens: number; source: AutoCompactSource } {
     const autoCompact = opts.autoCompact ?? true;
     const pct = autoCompact ? parsePctOverride(env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE) : null;
+    // "On native 1M models outside cloud sessions, it makes the default window
+    // 1M" (env-vars); CLAUDE_CODE_REMOTE marks a cloud session.
+    const makesDefault1M = pct !== null && !envOn(env.CLAUDE_CODE_REMOTE);
     const explicit = (window: number, source: AutoCompactSource) =>
         ({ tokens: compactionPoint(Math.min(clampAutoCompact(window), maxTokens), pct), source });
     const fromEnv = parseWindowEnv(env.CLAUDE_CODE_AUTO_COMPACT_WINDOW);
@@ -388,13 +399,16 @@ export function autoCompactWindow(
     const fromSettings = settingsWindow !== undefined ? settingsWindow : readWindowSetting(opts.model, opts.projectDir)?.window ?? null;
     if (typeof fromSettings === 'number') return explicit(fromSettings, 'settings');
     if (maxTokens >= 1_000_000) {
-        const auto400k = autoCompact && pct === null && isNative1MModel(opts.model);
-        if (auto400k && !opts.raised) return { tokens: AUTO_400K_COMPACT_TOKENS, source: 'auto-400k' };
+        const auto400k = autoCompact && !makesDefault1M && isNative1MModel(opts.model);
+        if (auto400k && !opts.raised) return { tokens: compactionPoint(AUTO_400K_WINDOW_TOKENS, pct), source: 'auto-400k' };
         return { tokens: compactionPoint(1_000_000, pct), source: auto400k ? 'auto-raised' : 'model-default' };
     }
-    // The docs give no compaction point for other windows ("compacts when the
-    // conversation reaches the model's context limit"): the full window.
-    return { tokens: compactionPoint(maxTokens, pct, 0), source: 'model-default' };
+    // The docs state no compaction point for other windows ("compacts when the
+    // conversation reaches the model's context limit"). The one datum is the
+    // sub-agents doc's automatic compaction at preTokens 167189 on a 200K
+    // window, which fits the same 33K reserve; this rests on that example, not
+    // on a stated rule. With auto-compaction off a session runs to its limit.
+    return { tokens: compactionPoint(maxTokens, pct, autoCompact ? AUTOCOMPACT_RESERVE_TOKENS : 0), source: 'model-default' };
 }
 
 /**
@@ -430,21 +444,8 @@ function resolveRawMaxTokens(model?: string, configOverride?: number, harnessWin
     return getContextConfig(model, null).maxTokens;
 }
 
-/**
- * Resolve the ctx% denominator: the auto-compact point for this model's
- * window (see autoCompactWindow). Name kept for the existing call sites.
- */
-export function resolveUsableContextWindow(
-    model?: string,
-    configOverride?: number,
-    harnessWindow?: number,
-    opts: { raised?: boolean; projectDir?: string } = {}
-): number {
-    return resolveAutoCompactWindow(model, configOverride, harnessWindow, opts).tokens;
-}
-
-/** resolveUsableContextWindow with its source, for callers that track the
- *  400K self-correction (tick.ts) and for doctor. */
+/** The ctx% denominator: the auto-compact point for this model's window
+ *  (see autoCompactWindow), with where it came from. */
 export function resolveAutoCompactWindow(
     model?: string,
     configOverride?: number,
@@ -454,7 +455,7 @@ export function resolveAutoCompactWindow(
     return autoCompactWindow(resolveMaxTokens(model, configOverride, harnessWindow), process.env, undefined, {
         model,
         raised: opts.raised,
-        autoCompact: readAutoCompactEnabled(),
+        autoCompact: readAutoCompactEnabled(opts.projectDir),
         projectDir: opts.projectDir
     });
 }

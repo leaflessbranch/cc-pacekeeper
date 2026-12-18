@@ -355,7 +355,7 @@ describe('save: goal lock', () => {
         fs.mkdirSync(proj, { recursive: true });
         fs.writeFileSync(path.join(proj, 'sid-9.jsonl'), JSON.stringify({ type: 'assistant', message: { usage: { input_tokens: 50_000 } } }) + '\n');
         const prev = process.env.CLAUDE_CONFIG_DIR;
-        // 50_000 / 200_000 = 25%, as long as the developer's own window
+        // 50_000 / 167_000 = 30%, as long as the developer's own window
         // overrides stay out of it.
         const prevWindow = process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
         const prevPct = process.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE;
@@ -374,7 +374,7 @@ describe('save: goal lock', () => {
         }
         const saved = listActive(CWD, CHECKPOINT_DIR)[0]!;
         expect(saved.frontmatter.session_id).toBe('sid-9');
-        expect((saved.frontmatter.meters as Record<string, unknown>).context_pct).toBe(25);
+        expect((saved.frontmatter.meters as Record<string, unknown>).context_pct).toBe(30);
     });
 
     /** Save with a transcript of `tokens` on `model`, window env isolated; returns context_pct. */

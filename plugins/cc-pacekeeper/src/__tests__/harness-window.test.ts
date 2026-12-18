@@ -47,9 +47,9 @@ describe('harness-reported context window', () => {
             const state = JSON.parse(fs.readFileSync(path.join(home, '.cache', 'cc-pacekeeper', 'session-state.json'), 'utf8'));
             expect(state['win-1'].harnessContextWindow).toEqual({ model: 'claude-opus-test [1M]', size: 200_000 });
 
-            // 100k of a 200k window, not of the ~967k a 1M model would compact at.
+            // 100k of a 200k window (compacting at ~167k), not of the ~967k a 1M model would compact at.
             const out = tick(home, { hook_event_name: 'UserPromptSubmit', prompt: 'hello' });
-            expect(out).toContain('ctx 50%');
+            expect(out).toContain('ctx 60%');
         } finally {
             fs.rmSync(home, { recursive: true, force: true });
         }
@@ -62,7 +62,7 @@ describe('harness-reported context window', () => {
                 'win-1': { sessionStartedAt: Date.now() - 60_000, lastEventAt: Date.now() - 60_000, harnessContextWindow: { model: 'claude-haiku-old', size: 200_000 } }
             }));
             const out = tick(home, { hook_event_name: 'UserPromptSubmit', prompt: 'hello' });
-            expect(out).not.toContain('ctx 50%');
+            expect(out).not.toContain('ctx 60%');
         } finally {
             fs.rmSync(home, { recursive: true, force: true });
         }

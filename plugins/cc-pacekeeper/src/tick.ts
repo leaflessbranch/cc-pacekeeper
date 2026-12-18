@@ -272,12 +272,12 @@ async function main(): Promise<void> {
             updateSession(key, nowMs, { ctxAutoSaveArmed: false });
         }
         if (ctxReading && ctxReading.level === 'critical' && !armed) {
-            // The window resolution above already reads the settings files on
-            // every main-thread tick; this call is one more read, on the rare
-            // tick that actually fires the directive.
+            // The window resolution above reads the settings files on every
+            // main-thread tick; this repeats that read, only on the rare tick
+            // that actually fires the directive.
             ctxAutoSaveDirective = formatCtxAutoSaveDirective(snap, {
                 mainThread: isMainThread,
-                autoCompact: readAutoCompactEnabled()
+                autoCompact: readAutoCompactEnabled(process.env.CLAUDE_PROJECT_DIR ?? cwd)
             });
             updateSession(key, nowMs, { ctxAutoSaveArmed: true });
         } else if (ctxReading && ctxReading.level !== 'warn' && ctxReading.level !== 'critical' && armed) {
