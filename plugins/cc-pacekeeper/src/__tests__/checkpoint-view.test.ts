@@ -59,8 +59,53 @@ describe('budgetMarkdown', () => {
         const body = ['Goal', 'In flight', 'Next', 'Open questions'].map(h => `## ${h}\n${lines(h, 70)}\n`).join('\n');
         const r = budgetMarkdown(body, 8_000);
         expect(r.text.length).toBeLessThanOrEqual(8_000);
-        expect(r.notShown).toContain('the end of this view');
-        expect(r.text).toContain('## Goal');
+        for (const h of ['Goal', 'In flight', 'Next', 'Open questions']) expect(r.text).toContain(`## ${h}\n- ${h} 0 `);
+    });
+
+    describe('one long line per section keeps the start of its text', () => {
+        const words = (tag: string, chars: number): string => `${tag} ` + 'lorem ipsum '.repeat(Math.ceil(chars / 12));
+        const cases: [string, string, number][] = [
+            ['Goal', 'START-GOAL', 8_500],
+            ['Next', 'START-NEXT', 30_000],
+            ['In flight', 'START-FLIGHT', 30_000]
+        ];
+        for (const [heading, tag, chars] of cases) {
+            for (const budget of [8_000, 25_000]) {
+                test(`${chars} character ${heading} at ${budget}`, () => {
+                    const others = ['Goal', 'In flight', 'Next'].filter(h => h !== heading).map(h => `## ${h}\nshort ${h}\n`);
+                    const body = [`## ${heading}\n${words(tag, chars)}\n`, ...others].join('\n');
+                    const r = budgetMarkdown(body, budget);
+                    expect(r.text.length).toBeLessThanOrEqual(budget);
+                    expect(r.text).toContain(`${tag} lorem ipsum`);
+                    if (body.length > budget) expect(r.text).toContain('[…cut]');
+                    else expect(r.text).toBe(body);
+                    for (const h of ['Goal', 'In flight', 'Next']) expect(r.text).toContain(`## ${h}`);
+                    if (body.length > budget) expect(r.text).toMatch(/(lorem|ipsum) \[…cut\]/); // cut at a word boundary
+                });
+            }
+        }
+
+        test('two 30K one-line sections both keep their start', () => {
+            const body = `## Goal\nG\n\n## In flight\n${words('START-FLIGHT', 30_000)}\n\n## Next\n${words('START-NEXT', 30_000)}\n`;
+            const r = budgetMarkdown(body, 8_000);
+            expect(r.text.length).toBeLessThanOrEqual(8_000);
+            expect(r.text).toContain('START-FLIGHT lorem');
+            expect(r.text).toContain('START-NEXT lorem');
+        });
+
+        test('a 30K one-line Status keeps the start of its line, marked cut', () => {
+            const body = `## Goal\nG\n\n## Status\n${words('START-STATUS', 30_000)}\n\n## Next\nN\n`;
+            const r = budgetMarkdown(body, 8_000);
+            expect(r.text.length).toBeLessThanOrEqual(8_000);
+            expect(r.text).toContain('START-STATUS lorem');
+            expect(r.text).toContain('[…cut]');
+        });
+
+        test('a long opening line and no headings keeps its start', () => {
+            const r = budgetMarkdown(words('START-OPEN', 30_000), 8_000);
+            expect(r.text.length).toBeLessThanOrEqual(8_000);
+            expect(r.text).toContain('START-OPEN lorem');
+        });
     });
 
     test('property: 500 random bodies are within budget, and identical when they fit', () => {
@@ -73,7 +118,7 @@ describe('budgetMarkdown', () => {
             for (const h of headings) {
                 if (rnd(2) === 0) continue;
                 const n = rnd(401);
-                const ls = Array.from({ length: n }, (_, i) => `line ${i} ${'y'.repeat(rnd(120))}`);
+                const ls = Array.from({ length: n }, (_, i) => `line ${i} ${rnd(20) === 0 ? 'word '.repeat(rnd(6000)) : 'y'.repeat(rnd(120))}`);
                 parts.push(`## ${h}\n${ls.join('\n')}\n`);
             }
             const body = parts.join('\n');

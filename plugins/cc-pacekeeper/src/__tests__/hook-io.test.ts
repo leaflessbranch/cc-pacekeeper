@@ -57,6 +57,25 @@ describe('emitAdditionalContext', () => {
         expect(ctx).toContain('x\n[pacekeeper: cut');
     });
 
+    test('one long line with no line break keeps its start, cut at a space', () => {
+        const ctx = emitted('START ' + 'wordy '.repeat(5000));
+        expect(ctx.length).toBeLessThanOrEqual(9_500);
+        expect(ctx.startsWith('START wordy')).toBe(true);
+        expect(ctx.endsWith('[pacekeeper: cut to fit the 10,000-character hook limit]')).toBe(true);
+        expect(ctx).toContain('wordy\n[pacekeeper');
+    });
+
+    test('text with an early line break but a long second line keeps most of it', () => {
+        const ctx = emitted('head\n' + 'word '.repeat(5000));
+        expect(ctx.length).toBeGreaterThan(9_000);
+    });
+
+    test('text with no break at all is cut hard', () => {
+        const ctx = emitted('z'.repeat(20_000));
+        expect(ctx.length).toBeLessThanOrEqual(9_500);
+        expect(ctx.startsWith('zzzz')).toBe(true);
+    });
+
     test('shorter text is written unchanged', () => {
         const text = 'y'.repeat(9_000);
         expect(emitted(text)).toBe(text);

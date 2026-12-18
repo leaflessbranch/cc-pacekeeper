@@ -4,6 +4,38 @@ const ALWAYS_HEADINGS = [/^goal\b/i, /^next\b/i, /^in flight\b/i, /^in progress\
 const SOON_HEADINGS = [/^constraints?\b/i, /^decisions?\b/i, /^references?\b/i];
 const TAIL_HEADINGS = [/^status\b/i, /^done\b/i, /^progress\b/i, /^log\b/i];
 
+const CUT_MARK = ' […cut]';
+
+/** The start of `line`, at most `room` characters, cut at a word boundary and marked; null when too little fits to be worth keeping. */
+function cutLine(line: string, room: number): string | null {
+    const keep = room - CUT_MARK.length;
+    if (keep < 20) return null;
+    let head = line.slice(0, keep);
+    const sp = head.lastIndexOf(' ');
+    if (sp > keep / 2) head = head.slice(0, sp);
+    return head.trimEnd() + CUT_MARK;
+}
+
+/** `text` shortened to at most `cap` characters from its end, by lines; a line that does not fit is cut, not dropped. */
+function trimSection(text: string, cap: number): string {
+    const lines = text.replace(/\n+$/, '').split('\n');
+    const room = cap - 40; // the "later lines" note
+    const keep: string[] = [lines[0]!];
+    let n = lines[0]!.length + 1;
+    let i = 1;
+    for (; i < lines.length; i++) {
+        const l = lines[i]!;
+        if (n + l.length + 1 > room) {
+            const c = cutLine(l, room - n - 1);
+            if (c) { keep.push(c); i++; }
+            break;
+        }
+        keep.push(l); n += l.length + 1;
+    }
+    const rest = lines.length - i;
+    return (rest > 0 ? [...keep, `(${rest} later line${rest === 1 ? '' : 's'} not shown)`] : keep).join('\n') + '\n';
+}
+
 /**
  * Fit a markdown checkpoint into `budget` characters; `text.length <= budget`
  * always. A body that already fits is returned unchanged, byte for byte. A
@@ -31,18 +63,20 @@ export function budgetMarkdown(body: string, budget: number): RenderResult {
         if (s.heading === '' || matches(s, ALWAYS_HEADINGS)) { pick.set(i, s.text); used += s.text.length + 1; }
     });
     const notShown: string[] = [];
-    // The always-kept sections alone are over the budget: the largest gives way from its end.
+    // The always-kept sections alone are over the budget: every section above a
+    // common cap gives way from its end (the cap is the largest that fits).
     if (used + footerRoom > budget) {
-        const [big] = [...pick.entries()].sort((a, b) => b[1].length - a[1].length);
-        const [i, text] = big!;
-        const room = Math.max(0, text.length - (used + footerRoom + 60 - budget));
-        const lines = text.split('\n');
-        const keep: string[] = [lines[0]!];
-        let n = lines[0]!.length + 1;
-        for (const l of lines.slice(1)) { if (n + l.length + 1 > room) break; keep.push(l); n += l.length + 1; }
-        pick.set(i, [...keep, `(${lines.length - keep.length} later lines not shown)`].join('\n') + '\n');
-        used -= text.length - pick.get(i)!.length;
-        notShown.push(`the end of ${head(sections[i]!) || 'the opening text'}`);
+        const lens = [...pick.values()].map(t => t.length + 41);
+        const fits = (cap: number) => lens.reduce((a, l) => a + Math.min(l, cap), 0) + footerRoom <= budget;
+        let lo = 0, hi = Math.max(...lens);
+        while (lo < hi) { const mid = Math.ceil((lo + hi) / 2); if (fits(mid)) lo = mid; else hi = mid - 1; }
+        for (const [i, text] of pick) {
+            if (text.length + 41 <= lo) continue;
+            const trimmed = trimSection(text, lo);
+            used -= text.length - trimmed.length;
+            pick.set(i, trimmed);
+            notShown.push(`the end of ${head(sections[i]!) || 'the opening text'}`);
+        }
     }
     const order = [
         ...sections.map((s, i) => ({ s, i })).filter(x => x.s.heading !== '' && matches(x.s, SOON_HEADINGS)),
@@ -56,7 +90,11 @@ export function budgetMarkdown(body: string, budget: number): RenderResult {
             let size = lines[0]!.length + 60;
             for (let j = lines.length - 1; j >= 1; j--) {
                 const l = lines[j]!;
-                if (used + size + l.length + 1 + footerRoom > budget) break;
+                if (used + size + l.length + 1 + footerRoom > budget) {
+                    const c = keep.every(k => k.trim() === '') ? cutLine(l, budget - footerRoom - used - size - 1) : null;
+                    if (c) { keep.unshift(c); size += c.length + 1; }
+                    break;
+                }
                 keep.unshift(l);
                 size += l.length + 1;
             }
@@ -77,7 +115,11 @@ export function budgetMarkdown(body: string, budget: number): RenderResult {
         const kept: string[] = [];
         let n = 0;
         for (const l of text.split('\n')) {
-            if (n + l.length + 1 + footerRoom > budget) break;
+            if (n + l.length + 1 + footerRoom > budget) {
+                const c = cutLine(l, budget - footerRoom - n - 1);
+                if (c) kept.push(c);
+                break;
+            }
             kept.push(l); n += l.length + 1;
         }
         text = kept.join('\n').trimEnd() + '\n';
