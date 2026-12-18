@@ -236,7 +236,7 @@ describe('the ctx% denominator for a model', () => {
         const prev = process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT;
         process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT = '1';
         try {
-            expect(usableWindow('claude-opus [1M]', 200_000)).toBe(200_000);
+            expect(usableWindow('claude-haiku-5-5', 200_000)).toBe(167_000);   // seen live: 165.2K to 167.4K
         } finally {
             if (prev === undefined) delete process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT;
             else process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT = prev;
@@ -248,6 +248,9 @@ describe('the ctx% denominator for a model', () => {
     // cannot: no 1M entitlement, Bedrock/Vertex at 200K.
     test('a harness-reported window beats the model hint', () => {
         expect(usableWindow('claude-opus [1M]', 200_000, 200_000)).toBe(200_000);
+        // A native-1M model the hook reports at 200K (no 1M entitlement): treated like
+        // CLAUDE_CODE_DISABLE_1M_CONTEXT=1. Assumed, not documented or tested live.
+        expect(usableWindow('claude-opus-5-5', 200_000, 200_000)).toBe(167_000);
         expect(usableWindow('claude-sonnet-x', 200_000, 1_000_000)).toBe(ONE_M_AUTOCOMPACT_TOKENS);
     });
 
@@ -273,6 +276,18 @@ describe('autoCompactWindow', () => {
     test('model default: 1M windows compact at 967k, smaller windows at the window', () => {
         expect(autoCompactWindow(1_000_000, {}, null)).toEqual({ tokens: 967_000, source: 'model-default' });
         expect(autoCompactWindow(200_000, {}, null)).toEqual({ tokens: 200_000, source: 'model-default' });
+        // model-config § Default auto-compact thresholds: Sonnet 4.6 and Opus 4.6 without
+        // extended context, and native-1M models held at 200K, compact at "the 200K boundary".
+        // Seen live on 2.1.352: sonnet-4-6 165.7K to 169.6K, haiku-4-5 (full window) 198K to 202K.
+        for (const m of ['claude-sonnet-4-6', 'claude-opus-4-6', 'claude-haiku-5-5', 'claude-opus-4-7']) {
+            expect(autoCompactWindow(200_000, {}, null, { model: m })).toEqual({ tokens: 167_000, source: 'model-default' });
+        }
+        for (const m of ['claude-haiku-4-5', 'claude-sonnet-4-5', 'claude-opus-4-5']) {
+            expect(autoCompactWindow(200_000, {}, null, { model: m })).toEqual({ tokens: 200_000, source: 'model-default' });
+        }
+        // auto-compaction off: a session runs to its limit
+        expect(autoCompactWindow(200_000, {}, null, { model: 'claude-sonnet-4-6', autoCompact: false }))
+            .toEqual({ tokens: 200_000, source: 'model-default' });
     });
 
     // A window set explicitly compacts 33K below it, like the two documented points (400K -> ~367K, 1M -> ~967K). Assumed for other sizes.
@@ -309,15 +324,25 @@ describe('autoCompactWindow', () => {
 
     // Docs, env-vars: a percentage (1-100) of the window; "higher ones stop at
     // its default threshold"; on native-1M models "it makes the default window 1M".
+    // The percentage is of the window minus 20K (inferred from live runs on 2.1.352, not
+    // documented): 200K at 50% compacted at 88.3K to 90.0K, 100K at 60% at 47.1K to 48.8K,
+    // a native-1M default at 10% at 97.5K to 99.7K. It does nothing for a session that
+    // compacts at the model's full limit (haiku-4-5 on defaults passed 122K at 50%).
     test('CLAUDE_AUTOCOMPACT_PCT_OVERRIDE moves the point earlier and makes the native-1M default 1M', () => {
         const pct = (n: string) => ({ CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: n });
         expect(autoCompactWindow(1_000_000, pct('50'), null, { model: 'claude-opus-5-5' }))
-            .toEqual({ tokens: 500_000, source: 'model-default' });
+            .toEqual({ tokens: 490_000, source: 'model-default' });
+        expect(autoCompactWindow(1_000_000, pct('10'), null, { model: 'claude-opus-5-5' }))
+            .toEqual({ tokens: 98_000, source: 'model-default' });
+        expect(autoCompactWindow(200_000, pct('50'), 200_000)).toEqual({ tokens: 90_000, source: 'settings' });
+        expect(autoCompactWindow(1_000_000, pct('60'), 100_000)).toEqual({ tokens: 48_000, source: 'settings' });
         expect(autoCompactWindow(1_000_000, pct('99'), null, { model: 'claude-opus-5-5' }))
             .toEqual({ tokens: 967_000, source: 'model-default' });
         expect(autoCompactWindow(1_000_000, pct('50'), 400_000, { model: 'claude-opus-5-5' }))
-            .toEqual({ tokens: 200_000, source: 'settings' });
-        expect(autoCompactWindow(200_000, pct('80'), null)).toEqual({ tokens: 160_000, source: 'model-default' });
+            .toEqual({ tokens: 190_000, source: 'settings' });
+        // a session that compacts at its full limit ignores it; one that compacts early does not
+        expect(autoCompactWindow(200_000, pct('50'), null, { model: 'claude-haiku-4-5' })).toEqual({ tokens: 200_000, source: 'model-default' });
+        expect(autoCompactWindow(200_000, pct('80'), null, { model: 'claude-sonnet-4-6' })).toEqual({ tokens: 144_000, source: 'model-default' });
         // not a percentage, or auto-compaction off: no effect
         expect(autoCompactWindow(1_000_000, pct('0'), null, { model: 'claude-opus-5-5' }).source).toBe('auto-400k');
         expect(autoCompactWindow(1_000_000, pct('150'), null, { model: 'claude-opus-5-5' }).source).toBe('auto-400k');
@@ -415,14 +440,14 @@ describe('CLAUDE_AUTOCOMPACT_PCT_OVERRIDE in a cloud session', () => {
     test('CLAUDE_CODE_REMOTE keeps the 400K default window, with the percentage applied to it', () => {
         const env = { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '50', CLAUDE_CODE_REMOTE: 'true' };
         expect(autoCompactWindow(1_000_000, env, null, { model: 'claude-opus-5-5' }))
-            .toEqual({ tokens: 200_000, source: 'auto-400k' });
+            .toEqual({ tokens: 190_000, source: 'auto-400k' });
         expect(autoCompactWindow(1_000_000, { ...env, CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: '99' }, null, { model: 'claude-opus-5-5' }))
             .toEqual({ tokens: 367_000, source: 'auto-400k' });
         expect(autoCompactWindow(1_000_000, env, null, { model: 'claude-opus-5-5', raised: true }))
-            .toEqual({ tokens: 500_000, source: 'auto-raised' });
+            .toEqual({ tokens: 490_000, source: 'auto-raised' });
         // not remote: the override makes the default window 1M
         expect(autoCompactWindow(1_000_000, { ...env, CLAUDE_CODE_REMOTE: '' }, null, { model: 'claude-opus-5-5' }))
-            .toEqual({ tokens: 500_000, source: 'model-default' });
+            .toEqual({ tokens: 490_000, source: 'model-default' });
     });
 });
 
@@ -570,7 +595,7 @@ describe('400K auto default and per-model sizes', () => {
         expect(autoCompactWindow(1_000_000, {}, null, { model: 'claude-opus-4-6' }))
             .toEqual({ tokens: ONE_M_AUTOCOMPACT_TOKENS, source: 'model-default' });
         expect(autoCompactWindow(200_000, {}, null, { model: 'claude-opus-5-5' }))
-            .toEqual({ tokens: 200_000, source: 'model-default' });
+            .toEqual({ tokens: 167_000, source: 'model-default' });   // a native-1M model at 200K: assumed like DISABLE_1M
     });
 
     test('a settings size beats auto; a settings "auto" is auto; the env var beats both', () => {

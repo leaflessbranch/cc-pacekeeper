@@ -142,18 +142,44 @@ export const ONE_M_AUTOCOMPACT_TOKENS = 967_000;
 export const AUTO_400K_WINDOW_TOKENS = 400_000;
 export const AUTO_400K_COMPACT_TOKENS = 367_000;
 
-/** Compaction runs this far below the auto-compact window. Both documented
+/** Compaction runs this far below the auto-compact window. The documented
  *  points agree: 400K -> ~367K and 1M -> ~967K (docs, model-config
- *  § Compaction near 400K on a 1M model). The docs give no figure for other
- *  sizes, so the same reserve is ASSUMED for every window set explicitly. */
+ *  § Compaction near 400K on a 1M model). Live runs on 2.1.352 agree for
+ *  explicit windows of 100K (66.7K to 68.3K) and 200K (164.9K to 168.9K), so
+ *  the same reserve is used for every window set explicitly. */
 export const AUTOCOMPACT_RESERVE_TOKENS = 33_000;
+
+/** The part of the window CLAUDE_AUTOCOMPACT_PCT_OVERRIDE does not count: the
+ *  percentage is of the window minus this. INFERRED from live runs on Claude
+ *  Code 2.1.352, not documented: window 200K at 50% compacted at 88.3K to
+ *  90.0K, 100K at 60% at 47.1K to 48.8K, a native-1M default at 10% at 97.5K
+ *  to 99.7K. */
+const PCT_OVERRIDE_BASE_OFFSET_TOKENS = 20_000;
 
 /** Where compaction runs for a window: the reserve below it, or earlier when
  *  CLAUDE_AUTOCOMPACT_PCT_OVERRIDE asks ("lower values compact earlier in
- *  that window, and higher ones stop at its default threshold"; env-vars). */
+ *  that window, and higher ones stop at its default threshold"; env-vars).
+ *  With no reserve the session compacts at the model's full limit, which the
+ *  override does not move ("applies only in sessions that compact before the
+ *  model's context limit"; claude-haiku-4-5 on defaults passed 122K at 50%). */
 function compactionPoint(window: number, pct: number | null, reserve = AUTOCOMPACT_RESERVE_TOKENS): number {
     const point = window - reserve;
-    return pct === null ? point : Math.min(point, Math.round(window * pct / 100));
+    if (pct === null || reserve === 0) return point;
+    return Math.min(point, Math.round((window - PCT_OVERRIDE_BASE_OFFSET_TOKENS) * pct / 100));
+}
+
+/**
+ * Whether a default window under 1M compacts early (at the reserve below it)
+ * rather than at the model's full limit. model-config § Default auto-compact
+ * thresholds: Sonnet 4.6 and Opus 4.6 without extended context, and native-1M
+ * models held at 200K (CLAUDE_CODE_DISABLE_1M_CONTEXT=1) "compact at the 200K
+ * boundary" (seen live: sonnet-4-6 165.7K to 169.6K, haiku-5-5 with
+ * DISABLE_1M 165.2K to 167.4K; haiku-4-5, outside the list, 198K to 202K). A
+ * native-1M model a hook reports at 200K for another reason (no 1M
+ * entitlement) is ASSUMED to behave like the DISABLE_1M case.
+ */
+function compactsEarlyBelow1M(model: string | undefined): boolean {
+    return isNative1MModel(model) || (!!model && /^claude-(sonnet|opus)-4-6$/.test(canonicalModelId(model)));
 }
 
 /** CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: a percentage from 1 to 100, else null. */
@@ -360,8 +386,9 @@ export interface AutoCompactOpts {
 /**
  * The token count at which Claude Code compacts a conversation on a model
  * whose window is `maxTokens`. This is the ctx% denominator: the meter reads
- * 100% when compaction is due, as far as the documented points and the
- * assumptions below go (see AUTOCOMPACT_RESERVE_TOKENS).
+ * 100% when compaction is due, as far as the documented and live-observed
+ * points go (see AUTOCOMPACT_RESERVE_TOKENS, compactsEarlyBelow1M and
+ * PCT_OVERRIDE_BASE_OFFSET_TOKENS).
  * The window, in Claude Code's order: CLAUDE_CODE_AUTO_COMPACT_WINDOW, then
  * the settings files (`settingsWindow`; undefined reads them, see
  * readWindowSetting), then `auto`. A window set explicitly is clamped to
@@ -372,8 +399,9 @@ export interface AutoCompactOpts {
  * window, Claude Code 2.1.334+), unless this session has already run past
  * 400K without compacting (`raised`), or auto-compaction is off; ~967K for
  * any other 1M window, or when CLAUDE_AUTOCOMPACT_PCT_OVERRIDE is set
- * outside a cloud session (it "makes the default window 1M"); the full
- * window otherwise.
+ * outside a cloud session (it "makes the default window 1M"); under 1M,
+ * 33K below the window for Sonnet 4.6, Opus 4.6 and native-1M models held
+ * there (see compactsEarlyBelow1M), the full window for any other model.
  *
  * Historical note: until 0.10 the denominator was 0.8 × window (ccstatusline's
  * "usable" ratio). On 1M models that reported ~95% at a real 760K, ~200K short
@@ -402,11 +430,9 @@ export function autoCompactWindow(
         if (auto400k && !opts.raised) return { tokens: compactionPoint(AUTO_400K_WINDOW_TOKENS, pct), source: 'auto-400k' };
         return { tokens: compactionPoint(1_000_000, pct), source: auto400k ? 'auto-raised' : 'model-default' };
     }
-    // Models without a 1M window compact at their full window by default
-    // (model-config: "when the conversation reaches the model's context
-    // limit"); observed live on 2.1.352: claude-haiku-4-5 on defaults
-    // auto-compacted between 198K and 202K. No reserve here.
-    return { tokens: compactionPoint(maxTokens, pct, 0), source: 'model-default' };
+    // Under 1M: the early-compacting models above carry the reserve (auto-compaction
+    // on), every other model compacts at its full window.
+    return { tokens: compactionPoint(maxTokens, pct, autoCompact && compactsEarlyBelow1M(opts.model) ? AUTOCOMPACT_RESERVE_TOKENS : 0), source: 'model-default' };
 }
 
 /**

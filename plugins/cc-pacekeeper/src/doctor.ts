@@ -111,13 +111,13 @@ export async function runDoctor(opts: { network?: boolean; transcript?: string }
                 : 'no window saved in the project-local, project or user settings.json.');
         }
         parts.push(autoOn
-            ? 'Where no window applies: current native-1M models (Fable, Sonnet 5+, Haiku 5.5, Opus 4.7+) default to a 400K window on Claude Code 2.1.334+, and a session seen past 400K without compacting is treated as 1M until it compacts; other 1M windows are 1M; other models compact at their full window.'
+            ? 'Where no window applies: current native-1M models (Fable, Sonnet 5+, Haiku 5.5, Opus 4.7+) default to a 400K window on Claude Code 2.1.334+, and a session seen past 400K without compacting is treated as 1M until it compacts; other 1M windows are 1M; Sonnet 4.6, Opus 4.6 and native-1M models held at 200K compact 33K below it (~167K); other models compact at their full window.'
             : 'Auto-compaction is off (DISABLE_AUTO_COMPACT, DISABLE_COMPACT or autoCompactEnabled), so a session runs to its limit: where no window applies, 1M windows count to ~967K and other models to their full window. A window above is still applied as written.');
-        parts.push('Compaction runs about 33K below the window (documented for 400K and 1M, assumed for other sizes; models without a 1M window compact at their full window by default), and ctx% reads 100% there.');
+        parts.push('Compaction runs about 33K below the window (documented for 400K and 1M, seen live at 100K and 200K), and ctx% reads 100% there.');
         const pct = parsePctOverride(process.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE);
         if (pct !== null) {
             parts.push(autoOn
-                ? `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=${pct}: compaction at ${pct}% of the window when that is earlier, and native-1M models default to a 1M window${process.env.CLAUDE_CODE_REMOTE ? ' (not in a cloud session, which CLAUDE_CODE_REMOTE marks)' : ''}.`
+                ? `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=${pct}: compaction at ${pct}% of the window minus 20K (inferred from live runs) when that is earlier, no effect on a model that compacts at its full limit, and native-1M models default to a 1M window${process.env.CLAUDE_CODE_REMOTE ? ' (not in a cloud session, which CLAUDE_CODE_REMOTE marks)' : ''}.`
                 : `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=${pct} is ignored while auto-compaction is off.`);
         }
         parts.push('Not visible to a hook, so not followed: the --autocompact flag, managed and server-managed settings, a --settings file, a size saved only to your claude.ai account, and a window Claude Code raises for a large system prompt. CLAUDE_CODE_AUTO_COMPACT_WINDOW changes where Claude Code itself compacts, for every model, and overrides /autocompact, the flag and the settings; pacekeeper follows it.');

@@ -41,16 +41,22 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the model's entry wins, `"auto"` included. Managed settings are not read.
 - **A saved or env window is measured where Claude Code compacts, about 33K
   below it.** `/autocompact 1M` reads 100% at about 967K, not 1M. The 33K is
-  documented for 400K and 1M windows and seen live at 100K
-  (compaction near 67K); assumed for other sizes. Models without a 1M window
-  compact at their full window by default, and are still measured against it.
+  documented for 400K and 1M windows and seen live at 100K (compaction near
+  67K) and 200K (about 167K).
+- **Defaults under 1M.** Sonnet 4.6, Opus 4.6 (without extended context) and
+  native-1M models held at 200K (`CLAUDE_CODE_DISABLE_1M_CONTEXT=1`, or a
+  window the hook reports at 200K, which is assumed to behave the same) compact
+  33K early, so they are measured against about 167K. Every other model
+  compacts at its full window and is measured against that. With
+  auto-compaction off the full window is used.
 - `CLAUDE_CODE_AUTO_COMPACT_WINDOW` accepts `k`/`M` suffixes as Claude Code
   does (`1M`, `500k`; `1M` used to be read as 100K), and a value that is not a
   size is ignored instead of being read as the 100K minimum.
 - `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` is honoured: compaction at that percentage
-  of the window when that is earlier, and a 1M default window on native-1M
-  models, except in a cloud session (`CLAUDE_CODE_REMOTE`), where it applies
-  to the 400K default.
+  of the window minus 20K when that is earlier (the 20K is inferred from live
+  runs, not documented), and a 1M default window on native-1M models, except in
+  a cloud session (`CLAUDE_CODE_REMOTE`), where it applies to the 400K default.
+  It has no effect on a model that compacts at its full limit.
 - **Auto-compaction off is detected the way Claude Code defines it.**
   `autoCompactEnabled` is read from the project-local, project and user
   settings (it was the user file only), and `DISABLE_AUTO_COMPACT` and
