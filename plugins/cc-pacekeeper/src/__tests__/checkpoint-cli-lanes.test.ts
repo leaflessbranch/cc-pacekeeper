@@ -541,3 +541,23 @@ describe('save: template without a body', () => {
         }
     });
 });
+
+describe('peek: the printed body respects resume_budget_chars', () => {
+    const bigBody = (): string => `## Goal\nG\n\n## Status\n${Array.from({ length: 600 }, (_, i) => `- step ${i} ${'z'.repeat(60)}`).join('\n')}\n\n## Next\nDo the next thing.\n`;
+    const printed = (out: string): string => out.slice(out.indexOf('\n\n') + 2, out.indexOf('\n=== End checkpoint ==='));
+
+    test('a 40K checkpoint prints within the default and within a configured budget', () => {
+        saveCheckpoint({ cwd: CWD, checkpointDirName: CHECKPOINT_DIR, frontmatter: { name: 'big' }, body: bigBody() });
+        expect(bigBody().length).toBeGreaterThan(40_000);
+
+        const out = captureStdout(() => verbPeek(parseArgs(['peek', 'big']), CWD, cfg));
+        expect(printed(out).length).toBeLessThanOrEqual(cfg.checkpoint.resume_budget_chars + 1);
+        expect(printed(out)).toContain('Do the next thing.');
+
+        const small = { ...cfg, checkpoint: { ...cfg.checkpoint, resume_budget_chars: 5_000 } };
+        const out2 = captureStdout(() => verbPeek(parseArgs(['peek', 'big']), CWD, small));
+        expect(printed(out2).length).toBeLessThanOrEqual(5_001);
+        expect(printed(out2)).toContain('Do the next thing.');
+        expect(out2).toContain('Not shown to keep this view short');
+    });
+});

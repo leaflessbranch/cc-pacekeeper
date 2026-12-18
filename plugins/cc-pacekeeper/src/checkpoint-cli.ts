@@ -22,6 +22,7 @@ import {
 import { contextPercent, readContextTokens, resolveSessionWindow } from './ctx-tokens';
 import { readUsageCacheFile } from './vendor/usage-fetch';
 import { projectRootFromTranscript, resolveProjectRoot, transcriptPathForSession, worktreeInfo } from './resolve-root';
+import { budgetMarkdown } from './checkpoint-view';
 import { archiveHandoff, listHandoffs, writeHandoff } from './agent-budget';
 import { formatDoctorReport, runDoctor } from './doctor';
 
@@ -292,14 +293,14 @@ function resolveTarget(selector: string | undefined, active: Checkpoint[]): Chec
     return found;
 }
 
-function printOrientation(ckpt: Checkpoint): void {
+function printOrientation(ckpt: Checkpoint, budget: number): void {
     process.stdout.write('=== Checkpoint orientation ===\n');
     process.stdout.write(`File: ${ckpt.path}\n`);
     process.stdout.write(`Lane: ${laneOf(ckpt.frontmatter)}\n`);
     process.stdout.write(`Created: ${ckpt.frontmatter.created_at}\n`);
     if (ckpt.frontmatter.git_branch) process.stdout.write(`Git: ${ckpt.frontmatter.git_branch} @ ${ckpt.frontmatter.git_head ?? '?'}\n`);
     process.stdout.write('\n');
-    process.stdout.write(ckpt.body + '\n');
+    process.stdout.write(budgetMarkdown(ckpt.body, budget).text + '\n');
     process.stdout.write('\n=== End checkpoint ===\n');
     // Auto-loop wake re-arming: if the block-reset wake time is still ahead,
     // the checkpoint being resumed manually (e.g. in-session) means whatever
@@ -368,7 +369,7 @@ export function verbPeek(args: Args, cwd: string, cfg: ReturnType<typeof loadCon
     const active = listActive(cwd, cfg.checkpoint_dir_name);
     const ckpt = resolveTarget(args.positional[0], active);
     if (!ckpt) { process.exitCode = active.length === 0 ? 0 : 1; return; }
-    printOrientation(ckpt);
+    printOrientation(ckpt, cfg.checkpoint.resume_budget_chars);
 }
 
 export function verbResume(args: Args, cwd: string, cfg: ReturnType<typeof loadConfig>): void {
@@ -376,7 +377,7 @@ export function verbResume(args: Args, cwd: string, cfg: ReturnType<typeof loadC
     const ckpt = resolveTarget(args.positional[0], active);
     if (!ckpt) { process.exitCode = active.length === 0 ? 0 : (args.positional[0] ? 1 : 0); return; }
 
-    printOrientation(ckpt);
+    printOrientation(ckpt, cfg.checkpoint.resume_budget_chars);
 
     // Same rule as `save`: record the resuming session only when its id is the
     // one with a transcript (see verbSave).
