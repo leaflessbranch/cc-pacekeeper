@@ -6,6 +6,8 @@ const HookStdinSchema = z.object({
     cwd: z.string().optional(),
     hook_event_name: z.string().optional(),
     source: z.string().optional(),
+    // SessionEnd only: why the session ended ('clear', 'logout', 'other', ...).
+    reason: z.string().optional(),
     tool_name: z.string().optional(),
     // UserPromptSubmit carries the submitted prompt text. Used to recognize
     // keepalive pings so they don't count as user activity.

@@ -32,6 +32,7 @@ import { fetchUsageData, readUsageCacheFile } from './vendor/usage-fetch';
 import type { UsageData } from './vendor/usage-types';
 import { fetchAndCacheMaxInputTokens, readCachedMaxInputTokens } from './model-info';
 import { budgetMarkdown } from './checkpoint-view';
+import { recordClear, takeClear } from './clear-handoff';
 import {
     effectivePause,
     formatPauseDirective,
@@ -88,6 +89,16 @@ async function main(): Promise<void> {
     // from being starved by (or clobbering) the main thread's shared session_id.
     const agentId = stdin.agent_id;
     const agentType = stdin.agent_type;
+
+    // SessionEnd has a 1.5 s budget that a hook's own timeout does not raise,
+    // so it returns before any config, usage, git or session-state work.
+    if (event === 'SessionEnd') {
+        if (agentId === undefined && stdin.reason === 'clear') {
+            recordClear({ pid: process.env.CLAUDE_PID, cwd, sessionId, at: Date.now() });
+        }
+        emitEmpty();
+        return;
+    }
     const key = stateKey(sessionId, agentId);
     const isMainThread = agentId === undefined;
 
@@ -148,9 +159,15 @@ async function main(): Promise<void> {
     if (isMainThread && event === 'SessionStart') {
         // After a compaction the summary is all Claude has; hand it this
         // session's checkpoint body instead of a pointer to run `resume`.
-        sessionStartBlock = isCompactStart
-            ? buildPostCompactContext(lookupRootFor(cwd), cfg.checkpoint_dir_name, sessionEntry.sessionStartedAt, sessionId, nowMs)
-            : buildSessionStartContext(lookupRootFor(cwd), cfg.checkpoint_dir_name);
+        // After /clear: the checkpoint the cleared session saved, as a directive
+        // to resume it; anything else (or nothing found) is the usual banner.
+        const cleared = event === 'SessionStart' && stdin.source === 'clear' && cfg.checkpoint.resume_after_clear
+            ? takeClear({ pid: process.env.CLAUDE_PID, cwd, now: nowMs })
+            : null;
+        sessionStartBlock = (cleared && buildClearContext(lookupRootFor(cwd), cfg.checkpoint_dir_name, cleared.sessionId, nowMs))
+            || (isCompactStart
+                ? buildPostCompactContext(lookupRootFor(cwd), cfg.checkpoint_dir_name, sessionEntry.sessionStartedAt, sessionId, nowMs)
+                : buildSessionStartContext(lookupRootFor(cwd), cfg.checkpoint_dir_name));
         // One-time channel onboarding. SessionStart, not Stop: Stop fires every
         // turn-end, so the question would repeat all session. Not on a compact
         // start either — that is the same session, mid-work.
@@ -846,6 +863,24 @@ function ageLabel(createdAt: string): string {
     if (Number.isNaN(created)) return '';
     const days = (Date.now() - created) / (24 * 60 * 60 * 1000);
     return `${days.toFixed(1)}d`;
+}
+
+/** After /clear: tell the fresh session to resume the checkpoint the cleared
+ *  session saved. '' when that session saved none (the caller falls back to the
+ *  usual banner); never another session's checkpoint. */
+export function buildClearContext(cwd: string, checkpointDirName: string, clearedSessionId: string, nowMs: number): string {
+    const mine = listActive(cwd, checkpointDirName)
+        .filter(c => typeof c.frontmatter.session_id === 'string' && c.frontmatter.session_id === clearedSessionId)
+        .sort((a, b) => Date.parse(b.frontmatter.created_at) - Date.parse(a.frontmatter.created_at))[0];
+    if (!mine) return '';
+    const lane = laneOf(mine.frontmatter);
+    const relPath = mine.path.startsWith(cwd) ? mine.path.slice(cwd.length + 1) : mine.path;
+    const lines = [
+        `🔁 This session was cleared after checkpoint "${lane}" was saved (${agoLabel(mine.frontmatter.created_at, nowMs)}, ${relPath}). Run \`pacekeeper-checkpoint resume ${lane} --session-id "$CLAUDE_CODE_SESSION_ID"\` now and continue from its "Next", unless the user's message asks for something else.`
+    ];
+    const handoffLines = formatHandoffLines(listHandoffs(cwd, checkpointDirName), checkpointDirName);
+    if (handoffLines.length > 0) lines.push('', ...handoffLines);
+    return lines.join('\n');
 }
 
 export function buildSessionStartContext(cwd: string, checkpointDirName: string): string {

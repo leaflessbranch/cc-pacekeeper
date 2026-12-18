@@ -68,6 +68,7 @@ function runTick(payload: Record<string, unknown>, extraEnv: Record<string, stri
     delete env.DISABLE_COMPACT;
     // A test that wants it sets it through extraEnv; the developer's own must not leak in.
     if (!('DISABLE_AUTO_COMPACT' in extraEnv)) delete env.DISABLE_AUTO_COMPACT;
+    if (!('CLAUDE_PID' in extraEnv)) delete env.CLAUDE_PID;
     const res = spawnSync('bun', ['run', '--silent', TICK], {
         input: JSON.stringify({ cwd: path.join(HOME, 'proj'), ...payload }),
         env,
@@ -674,5 +675,82 @@ describe('SessionStart(compact) re-orientation', () => {
         expect(ctx).toContain('Active checkpoint found');
         expect(ctx).toContain('checkpoint resume');
         expect(ctx).not.toContain('1. Run bun test');
+    });
+});
+
+describe('after /clear', () => {
+    const PROJ = () => path.join(HOME, 'proj');
+    const PID = { CLAUDE_PID: '4242' };
+    const BODY = '## Goal\nFinish the migration\n\n## Next\nSECRET-NEXT-STEP\n';
+
+    function saveLane(name: string, sessionId: string, createdAt?: string): void {
+        saveCheckpoint({
+            cwd: PROJ(), checkpointDirName: '.claude-checkpoints',
+            frontmatter: { name, session_id: sessionId, ...(createdAt ? { created_at: createdAt } : {}) }, body: BODY
+        });
+    }
+    function end(extra: Record<string, unknown> = {}, env: Record<string, string> = PID): string {
+        return runTick({ session_id: 'old-sid', hook_event_name: 'SessionEnd', reason: 'clear', ...extra }, env);
+    }
+    function start(env: Record<string, string> = PID): string {
+        const out = runTick({ session_id: newSid(), hook_event_name: 'SessionStart', source: 'clear' }, env);
+        return JSON.parse(out).hookSpecificOutput?.additionalContext ?? '';
+    }
+
+    test('the fresh session is told to resume the cleared session\'s checkpoint, once', () => {
+        writeUsage(40);
+        saveLane('work', 'old-sid');
+        expect(end()).toBe('{}');
+        const ctx = start();
+        expect(ctx).toContain('This session was cleared after checkpoint "work" was saved');
+        expect(ctx).toContain('pacekeeper-checkpoint resume work --session-id "$CLAUDE_CODE_SESSION_ID"');
+        expect(ctx).not.toContain('SECRET-NEXT-STEP');
+        expect(ctx).not.toContain('Finish the migration');
+        expect(start()).toContain('Active checkpoint found');
+    });
+
+    test('two active lanes: the directive names the one the cleared session saved', () => {
+        writeUsage(40);
+        saveLane('other', 'someone-else', '2026-12-18T10:00:00.000Z');
+        saveLane('mine', 'old-sid', '2026-12-18T09:00:00.000Z');
+        end();
+        const ctx = start();
+        expect(ctx).toContain('resume mine --session-id');
+        expect(ctx).not.toContain('resume other');
+    });
+
+    test.each([
+        ['no SessionEnd first', () => { /* nothing */ }, 'old-sid', PID, undefined],
+        ['SessionEnd with another reason', () => end({ reason: 'other' }), 'old-sid', PID, undefined],
+        ['a checkpoint stamped with another session', () => end(), 'other-sid', PID, undefined],
+        ['a checkpoint with a blank session_id line', () => end(), '', PID, undefined],
+        ['resume_after_clear false', () => end(), 'old-sid', PID, { checkpoint: { resume_after_clear: false } }],
+        ['a SessionEnd that carries agent_id', () => end({ agent_id: 'sub-1' }), 'old-sid', PID, undefined],
+        ['a different CLAUDE_PID on the start', () => end(), 'old-sid', { CLAUDE_PID: '9999' }, undefined]
+    ] as const)('the usual banner: %s', (_label, before, ckptSid, startEnv, config) => {
+        writeUsage(40);
+        if (config) {
+            fs.mkdirSync(path.join(HOME, '.config', 'cc-pacekeeper'), { recursive: true });
+            fs.writeFileSync(path.join(HOME, '.config', 'cc-pacekeeper', 'config.json'), JSON.stringify(config));
+        }
+        saveLane('work', ckptSid);
+        before();
+        const ctx = start(startEnv);
+        expect(ctx).toContain('Active checkpoint found');
+        expect(ctx).not.toContain('This session was cleared');
+        expect(ctx).not.toContain('SECRET-NEXT-STEP');
+    });
+
+    test('a SessionEnd tick returns before any config or session-state work', () => {
+        expect(end()).toBe('{}');
+        expect(fs.existsSync(path.join(HOME, '.cache', 'cc-pacekeeper', 'session-state.json'))).toBe(false);
+        expect(fs.existsSync(path.join(HOME, '.config', 'cc-pacekeeper', 'config.json'))).toBe(false);
+        expect(fs.existsSync(path.join(HOME, '.cache', 'cc-pacekeeper', 'clear-handoff.json'))).toBe(true);
+    });
+
+    test('hooks.json wires SessionEnd to the tick with a 2 second timeout', () => {
+        const hooks = JSON.parse(fs.readFileSync(path.join(import.meta.dir, '..', '..', 'hooks', 'hooks.json'), 'utf8')).hooks;
+        expect(hooks.SessionEnd[0].hooks[0].command).toContain('bin/pacekeeper-tick');
+        expect(hooks.SessionEnd[0].hooks[0].timeout).toBe(2);
     });
 });
