@@ -64,6 +64,10 @@ function runTick(payload: Record<string, unknown>, extraEnv: Record<string, stri
     delete env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
     delete env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE;
     delete env.CLAUDE_PROJECT_DIR;
+    delete env.CLAUDE_CODE_REMOTE;
+    delete env.DISABLE_COMPACT;
+    // A test that wants it sets it through extraEnv; the developer's own must not leak in.
+    if (!('DISABLE_AUTO_COMPACT' in extraEnv)) delete env.DISABLE_AUTO_COMPACT;
     const res = spawnSync('bun', ['run', '--silent', TICK], {
         input: JSON.stringify({ cwd: path.join(HOME, 'proj'), ...payload }),
         env,

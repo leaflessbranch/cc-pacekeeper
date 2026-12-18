@@ -176,7 +176,7 @@ export const AUTO_400K_RAISED_ABOVE_TOKENS = AUTO_400K_WINDOW_TOKENS;
 const AUTO_COMPACT_MIN_TOKENS = 100_000;
 const AUTO_COMPACT_MAX_TOKENS = 1_000_000;
 
-function clampAutoCompact(tokens: number): number {
+export function clampAutoCompact(tokens: number): number {
     return Math.min(AUTO_COMPACT_MAX_TOKENS, Math.max(AUTO_COMPACT_MIN_TOKENS, tokens));
 }
 

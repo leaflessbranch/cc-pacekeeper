@@ -360,10 +360,12 @@ describe('save: goal lock', () => {
         const prevWindow = process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
         const prevPct = process.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE;
         const prevProject = process.env.CLAUDE_PROJECT_DIR;
+        const prevDisable = process.env.DISABLE_AUTO_COMPACT;
         process.env.CLAUDE_CONFIG_DIR = cfgDir;
         delete process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
         delete process.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE;
         delete process.env.CLAUDE_PROJECT_DIR;
+        delete process.env.DISABLE_AUTO_COMPACT;
         try {
             await save(['--name', 'lane', '--session-id', 'sid-9', '--body-file', bodyFile('## Goal\nG\n')]);
         } finally {
@@ -371,6 +373,7 @@ describe('save: goal lock', () => {
             if (prevWindow !== undefined) process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = prevWindow;
             if (prevPct !== undefined) process.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE = prevPct;
             if (prevProject !== undefined) process.env.CLAUDE_PROJECT_DIR = prevProject;
+            if (prevDisable !== undefined) process.env.DISABLE_AUTO_COMPACT = prevDisable;
         }
         const saved = listActive(CWD, CHECKPOINT_DIR)[0]!;
         expect(saved.frontmatter.session_id).toBe('sid-9');
@@ -387,7 +390,7 @@ describe('save: goal lock', () => {
             fs.mkdirSync(path.join(CWD, '.claude'), { recursive: true });
             fs.writeFileSync(path.join(CWD, '.claude', 'settings.local.json'), JSON.stringify(projectSettings));
         }
-        const keys = ['CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_AUTO_COMPACT_WINDOW', 'CLAUDE_AUTOCOMPACT_PCT_OVERRIDE', 'CLAUDE_PROJECT_DIR', 'DISABLE_AUTO_COMPACT', 'CLAUDE_CODE_DISABLE_1M_CONTEXT'];
+        const keys = ['CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_AUTO_COMPACT_WINDOW', 'CLAUDE_AUTOCOMPACT_PCT_OVERRIDE', 'CLAUDE_PROJECT_DIR', 'DISABLE_AUTO_COMPACT', 'DISABLE_COMPACT', 'CLAUDE_CODE_REMOTE', 'CLAUDE_CODE_DISABLE_1M_CONTEXT'];
         const prev = Object.fromEntries(keys.map(k => [k, process.env[k]]));
         for (const k of keys) delete process.env[k];
         process.env.CLAUDE_CONFIG_DIR = cfgDir;

@@ -31,6 +31,8 @@ function tick(home: string, payload: Record<string, unknown>, extraEnv: Record<s
     delete env.CLAUDE_PROJECT_DIR;
     delete env.CLAUDE_CODE_DISABLE_1M_CONTEXT;
     delete env.DISABLE_AUTO_COMPACT;
+    delete env.DISABLE_COMPACT;
+    delete env.CLAUDE_CODE_REMOTE;
     Object.assign(env, extraEnv);
     const res = spawnSync('bun', ['run', TICK], {
         input: JSON.stringify({ session_id: 'win-1', cwd: path.join(home, 'proj'), transcript_path: path.join(home, 't.jsonl'), ...payload }),
