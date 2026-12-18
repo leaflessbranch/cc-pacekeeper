@@ -21,7 +21,7 @@ Plus **extra-usage credits** state, so when limits approach Claude can ask wheth
 ### New in v0.11
 
 - **A tested checkpoint template** — saves now ask for constraints, decisions (with what each replaced and what was rejected) and what each open step depends on. In a six-cycle test this kept most of the structure that plain markdown used to lose; links between finished work could still be lost.
-- **`resume` prints a view that fits** — at most `checkpoint.resume_budget_chars` characters (default 25,000), keeping Goal, Next, In flight and Open questions whole and naming what was left out. The checkpoint re-injected after a compaction is shortened the same way, so Next survives, and no hook injection exceeds Claude Code's 10,000-character limit.
+- **`resume` prints a view that fits** — at most `checkpoint.resume_budget_chars` characters (default 25,000, at most 28,000), keeping Goal, Next, In flight and Open questions (cut from their ends only if they alone exceed the budget) and naming what was left out. The checkpoint re-injected after a compaction is shortened the same way, so Next survives, and no hook injection exceeds Claude Code's 10,000-character limit.
 - **`/clear` resumes what was saved** — the fresh session is told to run `resume` for the checkpoint the cleared session saved (`checkpoint.resume_after_clear`, default on). `checkpoint.resume_mode: "clear"` makes the critical-context directive finish the step, save again and hand you a clean point to `/clear`; the default `"compact"` is unchanged.
 
 ### New in v0.10

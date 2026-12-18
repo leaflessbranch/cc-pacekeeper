@@ -36,7 +36,7 @@ When the 5-hour block crosses the configured auto buffer (`auto.five_hour_pct`, 
 
 ## Clear mode
 
-`checkpoint.resume_mode` in the config is `compact` by default: at critical context you save, keep to small steps, and Claude Code compacts (pacekeeper re-injects the checkpoint afterwards). With `clear`, the critical-context directive instead asks you to save, finish only the step already in progress, save again with what changed, and tell the user the checkpoint is ready for `/clear`. Do exactly that: no new work after the second save, and say plainly that they can `/clear` now and the fresh session is told to resume it.
+`checkpoint.resume_mode` in the config is `compact` by default: at critical context you save, keep to small steps, and Claude Code compacts (pacekeeper re-injects the checkpoint afterwards). With `clear`, the critical-context directive instead asks you to save, finish only the step already in progress, save again with what changed, and tell the user the checkpoint is ready for `/clear`. Do exactly that: no new work after the second save, and say plainly that they can `/clear` now and the fresh session is told to resume it (with `checkpoint.resume_after_clear` off, tell them to run `resume` there).
 
 ## Handoffs
 
@@ -62,7 +62,7 @@ The user's request, verbatim (the goal: set on the first save, then it is locked
 
 ### Writing the body
 
-Fill every section of the template, then pass it with `--body-file <tmpfile>` or on stdin. A markdown save rewrites the whole checkpoint, so it repeats everything still relevant from the previous one, including finished work with what it depended on.
+Fill every section of the template, then pass it with `--body-file <tmpfile>` or on stdin. A save rewrites the whole checkpoint, so it repeats everything still relevant from the previous one, including finished work with what it depended on.
 
 **The Goal section is locked per lane.** On the first save in a lane, write the user's request in their own words, quoted verbatim, plus at most one line of scope. On every later save in the same lane, copy the lane's Goal **verbatim** — do not paraphrase, shorten, or add progress notes, ETAs, or user quotes to it; those go under Status. The CLI refuses a save whose Goal differs from the lane's current goal (exit 2, both goals printed). Pass `--goal-changed` only when the user explicitly redirected the work in this session; the checkpoint then records `goal_changed: true` and `list` shows it. Never pass the flag to make an error go away.
 
@@ -74,9 +74,9 @@ The body temp file's location does **not** affect where the checkpoint is writte
 
 ## Resume flow
 
-**Always resume via the CLI — never by reading the `.md` file yourself.** `pacekeeper-checkpoint resume` prints the body of the target active checkpoint **and archives it** (status `resumed`, moved to `archive/`, with `resumed_at` and — if `--session-id` was passed — `resumed_by_session` recorded). Reading the file directly gives you the same text but skips the archival, so the checkpoint stays `active` and gets re-surfaced on the next SessionStart as if it were never picked up. If the SessionStart banner shows an active checkpoint, run `resume` to orient — do not Read the path it prints. After running it, you have full orientation — proceed from "Next" unless the user redirects.
+**Always resume via the CLI — never by reading the `.md` file yourself.** `pacekeeper-checkpoint resume` prints the body of the target active checkpoint **and archives it** (status `resumed`, moved to `archive/`, with `resumed_at` and — if `--session-id` was passed — `resumed_by_session` recorded). Reading the file directly gives you the same text but skips the archival, so the checkpoint stays `active` and gets re-surfaced on the next SessionStart as if it were never picked up. If the SessionStart banner shows an active checkpoint, run `resume` to orient — do not Read the path it prints. The one exception: for parts a cut view says it left out, read the archived file `resume` printed. After running it, you have full orientation — proceed from "Next" unless the user redirects.
 
-`resume` prints a view of at most `checkpoint.resume_budget_chars` characters (default 25,000); when the view was cut, its last line says what is missing; read the checkpoint file for those parts (resume prints where it moved it). After `/clear`, pacekeeper tells the fresh session to run `resume` for the checkpoint the cleared session saved; do that first.
+`resume` prints a view of at most `checkpoint.resume_budget_chars` characters (default 25,000); when the view was cut, its last line says what is missing; read the checkpoint file for those parts (resume prints where it moved it). After `/clear`, pacekeeper tells the fresh session to run `resume` for the checkpoint the cleared session saved; do that first, unless the user's message asks for something else.
 
 If a single lane is active, bare `resume` picks it. If multiple lanes are active, bare `resume` lists them and asks the user to pick — nothing is archived until you re-run `resume <name>` or `resume N` with a specific lane. Use `peek <name|N>` first if you just want to preview a lane without committing to resuming it.
 
