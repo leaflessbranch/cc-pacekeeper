@@ -128,10 +128,25 @@ export function readMostRecentModel(transcriptPath: string): string | null {
     return null;
 }
 
-/** Claude Code's default auto-compact point for a model with a native 1M
- *  window ("compact before the window fills, at about 967K tokens by default"
- *  — docs, model-config § Default auto-compact thresholds). */
+/** Where Claude Code compacts a 1M-window session whose auto-compact window is
+ *  the full 1M ("compaction runs at about 967K tokens" after `/autocompact 1M`
+ *  — docs, model-config § Compaction near 400K on a 1M model). Also the point
+ *  for 1M models that are NOT native 1M (Opus 4.6 / Sonnet 4.6 `[1m]`), which
+ *  compact at the context limit by default. */
 export const ONE_M_AUTOCOMPACT_TOKENS = 967_000;
+
+/** `auto` on a current native-1M model is a 400K window (Claude Code 2.1.334+,
+ *  docs, model-config § Compaction near 400K on a 1M model): "On auto at 400K,
+ *  compaction runs at about 367K tokens." */
+export const AUTO_400K_WINDOW_TOKENS = 400_000;
+export const AUTO_400K_COMPACT_TOKENS = 367_000;
+
+/** A session seen above this many tokens without compacting is not on a 400K
+ *  window, whatever the defaults say (docs list cases that run past 400K on
+ *  auto: a resumed conversation already past 400K, scheduled tasks, versions
+ *  before 2.1.334, a raised window for large system prompts, a size saved only
+ *  to a claude.ai account). */
+export const AUTO_400K_RAISED_ABOVE_TOKENS = AUTO_400K_WINDOW_TOKENS;
 
 /** Claude Code clamps the auto-compact window to this range (docs,
  *  settings-reference: "number of tokens, from 100000 to 1000000"). */
@@ -143,15 +158,26 @@ function clampAutoCompact(tokens: number): number {
 }
 
 /**
- * Parse CLAUDE_CODE_AUTO_COMPACT_WINDOW, which takes a plain token count ONLY
- * (docs, env-vars reference): `500k` reads as `500` — and then clamps to the
- * 100K minimum. Deliberately not parseWindowSetting: mirroring Claude Code's
- * value semantics is the whole point of this denominator.
+ * Parse CLAUDE_CODE_AUTO_COMPACT_WINDOW (docs, model-config § Values and
+ * warnings): a plain number is that many tokens (`200` means 200 tokens, then
+ * the 100K minimum), and since Claude Code 2.1.304 a `k` or `M` suffix means
+ * thousands or millions (`500k`, `1M`). Deliberately not parseWindowSetting,
+ * whose bare 100..1000 means thousands: the env var does not.
  */
-function parseWindowEnv(raw: unknown): number | null {
+export function parseWindowEnv(raw: unknown): number | null {
     if (typeof raw !== 'string') return null;
-    const n = Number.parseInt(raw, 10);
-    return Number.isFinite(n) ? n : null;
+    const m = /^\s*(\d+(?:\.\d+)?)\s*([kKmM])?\s*$/.exec(raw);
+    if (!m) {
+        // Legacy leniency: a leading integer still counts as tokens.
+        const n = Number.parseInt(raw, 10);
+        return Number.isFinite(n) ? n : null;
+    }
+    const n = Number.parseFloat(m[1]!);
+    if (!Number.isFinite(n)) return null;
+    const unit = m[2]?.toLowerCase();
+    if (unit === 'm') return Math.round(n * 1_000_000);
+    if (unit === 'k') return Math.round(n * 1_000);
+    return Math.round(n);
 }
 
 /**
@@ -173,14 +199,85 @@ export function parseWindowSetting(raw: unknown): number | null {
     return n >= 100 && n <= 1000 ? Math.round(n * 1_000) : Math.round(n);
 }
 
-/** `autoCompactWindow` from Claude Code's user settings.json, or null. */
-export function readAutoCompactSetting(): number | null {
+function readUserSettings(): Record<string, unknown> | null {
     try {
         const raw = fs.readFileSync(path.join(getClaudeConfigDir(), 'settings.json'), 'utf8');
-        const parsed = JSON.parse(raw) as { autoCompactWindow?: unknown };
-        return parseWindowSetting(parsed.autoCompactWindow);
+        const parsed = JSON.parse(raw) as unknown;
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : null;
     } catch {
         return null;
+    }
+}
+
+/** Top-level `autoCompactWindow` from Claude Code's user settings.json, or null. */
+export function readAutoCompactSetting(): number | null {
+    return parseWindowSetting(readUserSettings()?.autoCompactWindow);
+}
+
+/**
+ * Canonical form of a model id for `modelSettings` lookups. Claude Code
+ * "writes each entry under the model's canonical name, such as
+ * `claude-opus-5-5`, and matches that model's alias, date-suffixed, `[1m]`,
+ * and recognized provider-specific IDs to the same entry" (docs,
+ * settings-reference § modelSettings). Aliases (`opus`) cannot be resolved
+ * here; transcripts and hooks carry full ids.
+ */
+export function canonicalModelId(model: string): string {
+    let id = model.trim().toLowerCase();
+    id = id.replace(/\s*\[[^\]]*\]\s*$/, '');                 // [1m]
+    const at = id.indexOf('claude-');
+    if (at > 0) id = id.slice(at);                              // us.anthropic.claude-…, provider prefixes
+    id = id.replace(/@.*$/, '');                                 // vertex: claude-…@20251101
+    id = id.replace(/-v\d+(?::\d+)?$/, '');                     // bedrock: …-v1:0
+    id = id.replace(/-\d{8}$/, '');                              // date suffix
+    return id;
+}
+
+/**
+ * The per-model `modelSettings[<model>].autoCompactWindow` from Claude Code's
+ * user settings.json (where `/autocompact` saves since 2.1.288, and where the
+ * one-time "Autocompact now defaults to 400k tokens" prompt's Keep saves 1M):
+ * a token count, `'auto'`, or null when the model has no entry.
+ */
+export function readModelAutoCompactSetting(model: string | undefined): number | 'auto' | null {
+    if (!model) return null;
+    const ms = readUserSettings()?.modelSettings;
+    if (!ms || typeof ms !== 'object' || Array.isArray(ms)) return null;
+    const want = canonicalModelId(model);
+    for (const [key, entry] of Object.entries(ms as Record<string, unknown>)) {
+        if (canonicalModelId(key) !== want) continue;
+        if (!entry || typeof entry !== 'object') return null;
+        const v = (entry as Record<string, unknown>).autoCompactWindow;
+        if (typeof v === 'string' && v.trim().toLowerCase() === 'auto') return 'auto';
+        return parseWindowSetting(v);
+    }
+    return null;
+}
+
+/**
+ * Whether `auto` means the 400K window for this model: current models with a
+ * native 1M window — "the Fable models, Sonnet 5 and later, Haiku 5.5, and
+ * Opus 4.7 and later" (docs, model-config § Default auto-compact thresholds).
+ * Anything else, including ids Claude Code would not recognize (gateway
+ * aliases), keeps compacting at its window, so it answers false.
+ */
+export function isNative1MModel(model: string | undefined): boolean {
+    if (!model) return false;
+    const id = canonicalModelId(model);
+    const m = /claude-(opus|sonnet|haiku|fable|mythos)-(\d+)(?:-(\d+))?(?![\d])/.exec(id);
+    if (!m) return false;
+    const family = m[1]!;
+    const major = Number(m[2]);
+    const minor = m[3] !== undefined ? Number(m[3]) : 0;
+    // Old-style ids put the version first (claude-3-5-sonnet); those never match above.
+    const atLeast = (a: number, b: number): boolean => major > a || (major === a && minor >= b);
+    switch (family) {
+        case 'fable': return true;
+        case 'mythos': return true;
+        case 'sonnet': return atLeast(5, 0);
+        case 'haiku': return atLeast(5, 5);
+        case 'opus': return atLeast(4, 7);
+        default: return false;
     }
 }
 
@@ -203,31 +300,59 @@ export function readAutoCompactEnabled(): boolean {
     }
 }
 
-export type AutoCompactSource = 'env' | 'settings' | 'model-default';
+export type AutoCompactSource = 'env' | 'model-settings' | 'settings' | 'auto-400k' | 'auto-raised' | 'model-default';
+
+export interface AutoCompactOpts {
+    /** The session's model id, for `modelSettings` and the native-1M test. */
+    model?: string;
+    /** A per-model `modelSettings` value already read (tests); undefined reads settings.json. */
+    modelSetting?: number | 'auto' | null;
+    /** This session was seen past 400K without compacting: `auto` is not 400K here. */
+    raised?: boolean;
+    /** Auto-compaction on (default true). Off, a session runs to its limit. */
+    autoCompact?: boolean;
+}
 
 /**
  * The token count at which Claude Code compacts a conversation on a model
  * whose window is `maxTokens`. This is the ctx% denominator: the meter reads
  * 100% exactly when compaction is due, matching Claude Code's own meter.
  * Precedence mirrors Claude Code: CLAUDE_CODE_AUTO_COMPACT_WINDOW → the
- * `autoCompactWindow` user setting → the model default (~967K for 1M windows,
- * the full window otherwise). Either override is clamped to [100K, 1M] as
- * Claude Code clamps it, then capped at the window.
+ * model's `modelSettings` entry → the top-level `autoCompactWindow` user
+ * setting → `auto`. Overrides are clamped to [100K, 1M] as Claude Code clamps
+ * them, then capped at the window.
  *
- * Historical note: until this change the denominator was 0.8 × window
- * (ccstatusline's "usable" ratio). On 1M models that reported ~95% at a real
- * 760K, ~200K short of compaction — observed live driving premature
- * checkpoint-and-restart cycles that discarded the whole conversation.
+ * `auto` is the model default: ~367K on a current native-1M model (400K
+ * window, Claude Code 2.1.334+), unless this session has already run past
+ * 400K without compacting (`raised`), or auto-compaction is off; ~967K for
+ * any other 1M window; the full window otherwise.
+ *
+ * Historical note: until 0.10 the denominator was 0.8 × window (ccstatusline's
+ * "usable" ratio). On 1M models that reported ~95% at a real 760K, ~200K short
+ * of compaction — observed live driving premature checkpoint-and-restart
+ * cycles that discarded the whole conversation.
  */
 export function autoCompactWindow(
     maxTokens: number,
     env: NodeJS.ProcessEnv = process.env,
-    settingsWindow: number | null = readAutoCompactSetting()
+    settingsWindow: number | null = readAutoCompactSetting(),
+    opts: AutoCompactOpts = {}
 ): { tokens: number; source: AutoCompactSource } {
     const fromEnv = parseWindowEnv(env.CLAUDE_CODE_AUTO_COMPACT_WINDOW);
     if (fromEnv !== null) return { tokens: Math.min(clampAutoCompact(fromEnv), maxTokens), source: 'env' };
-    if (settingsWindow !== null) return { tokens: Math.min(clampAutoCompact(settingsWindow), maxTokens), source: 'settings' };
-    return { tokens: maxTokens >= 1_000_000 ? ONE_M_AUTOCOMPACT_TOKENS : maxTokens, source: 'model-default' };
+    const perModel = opts.modelSetting !== undefined ? opts.modelSetting : readModelAutoCompactSetting(opts.model);
+    if (typeof perModel === 'number') return { tokens: Math.min(clampAutoCompact(perModel), maxTokens), source: 'model-settings' };
+    // A per-model "auto" beats the top-level key in the same file.
+    if (perModel !== 'auto' && settingsWindow !== null) return { tokens: Math.min(clampAutoCompact(settingsWindow), maxTokens), source: 'settings' };
+    if (maxTokens >= 1_000_000) {
+        if ((opts.autoCompact ?? true) && isNative1MModel(opts.model)) {
+            return opts.raised
+                ? { tokens: ONE_M_AUTOCOMPACT_TOKENS, source: 'auto-raised' }
+                : { tokens: AUTO_400K_COMPACT_TOKENS, source: 'auto-400k' };
+        }
+        return { tokens: ONE_M_AUTOCOMPACT_TOKENS, source: 'model-default' };
+    }
+    return { tokens: maxTokens, source: 'model-default' };
 }
 
 /**
@@ -267,8 +392,39 @@ function resolveRawMaxTokens(model?: string, configOverride?: number, harnessWin
  * Resolve the ctx% denominator: the auto-compact point for this model's
  * window (see autoCompactWindow). Name kept for the existing call sites.
  */
-export function resolveUsableContextWindow(model?: string, configOverride?: number, harnessWindow?: number): number {
-    return autoCompactWindow(resolveMaxTokens(model, configOverride, harnessWindow)).tokens;
+export function resolveUsableContextWindow(
+    model?: string,
+    configOverride?: number,
+    harnessWindow?: number,
+    opts: { raised?: boolean } = {}
+): number {
+    return resolveAutoCompactWindow(model, configOverride, harnessWindow, opts).tokens;
+}
+
+/** resolveUsableContextWindow with its source, for callers that track the
+ *  400K self-correction (tick.ts) and for doctor. */
+export function resolveAutoCompactWindow(
+    model?: string,
+    configOverride?: number,
+    harnessWindow?: number,
+    opts: { raised?: boolean } = {}
+): { tokens: number; source: AutoCompactSource } {
+    return autoCompactWindow(resolveMaxTokens(model, configOverride, harnessWindow), process.env, readAutoCompactSetting(), {
+        model,
+        raised: opts.raised,
+        autoCompact: readAutoCompactEnabled()
+    });
+}
+
+/**
+ * True when a reading proves the session is not on a 400K window: the window
+ * was resolved as `auto` 400K, yet the conversation holds more than 400K
+ * tokens with no compaction since (a compact_boundary reading is post-compact
+ * and never counts).
+ */
+export function exceeds400kAuto(source: AutoCompactSource, ctx: ContextTokens | null): boolean {
+    return source === 'auto-400k' && ctx !== null && ctx.fromCompactBoundary !== true
+        && ctx.contextLength > AUTO_400K_RAISED_ABOVE_TOKENS;
 }
 
 export function contextPercent(contextLength: number, usableTokens: number): number {

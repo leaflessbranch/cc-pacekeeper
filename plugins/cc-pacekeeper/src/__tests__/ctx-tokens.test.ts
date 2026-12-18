@@ -4,9 +4,10 @@ import * as os from 'os';
 import * as path from 'path';
 
 import {
-    autoCompactWindow, contextPercent, ONE_M_AUTOCOMPACT_TOKENS, parseWindowSetting,
-    readAutoCompactEnabled, readAutoCompactSetting, readContextTokens, readMostRecentModel,
-    resolveUsableContextWindow
+    AUTO_400K_COMPACT_TOKENS, autoCompactWindow, canonicalModelId, contextPercent, exceeds400kAuto,
+    isNative1MModel, ONE_M_AUTOCOMPACT_TOKENS, parseWindowEnv, parseWindowSetting,
+    readAutoCompactEnabled, readAutoCompactSetting, readContextTokens, readModelAutoCompactSetting,
+    readMostRecentModel, resolveAutoCompactWindow, resolveUsableContextWindow
 } from '../ctx-tokens';
 
 let TRANSCRIPT: string;
@@ -168,17 +169,20 @@ describe('readMostRecentModel', () => {
 });
 
 /** Keep the window tests off the developer's own env and settings.json. */
-function isolateAutoCompactEnv(): void {
+function isolateAutoCompactEnv(): () => string {
     let dir: string;
     let prevWindow: string | undefined;
     let prevConfigDir: string | undefined;
     let prevDisable1M: string | undefined;
+    let prevDisableAuto: string | undefined;
     beforeEach(() => {
         prevWindow = process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
         prevConfigDir = process.env.CLAUDE_CONFIG_DIR;
         prevDisable1M = process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT;
+        prevDisableAuto = process.env.DISABLE_AUTO_COMPACT;
         delete process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
         delete process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT;
+        delete process.env.DISABLE_AUTO_COMPACT;
         dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pace-ctx-env-'));
         process.env.CLAUDE_CONFIG_DIR = dir;
     });
@@ -189,8 +193,11 @@ function isolateAutoCompactEnv(): void {
         else process.env.CLAUDE_CONFIG_DIR = prevConfigDir;
         if (prevDisable1M === undefined) delete process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT;
         else process.env.CLAUDE_CODE_DISABLE_1M_CONTEXT = prevDisable1M;
+        if (prevDisableAuto === undefined) delete process.env.DISABLE_AUTO_COMPACT;
+        else process.env.DISABLE_AUTO_COMPACT = prevDisableAuto;
         fs.rmSync(dir, { recursive: true, force: true });
     });
+    return () => dir;
 }
 
 describe('resolveUsableContextWindow', () => {
@@ -201,8 +208,19 @@ describe('resolveUsableContextWindow', () => {
         expect(resolveUsableContextWindow(undefined, 200_000)).toBe(200_000);
     });
 
-    test('a 1M window from a display-name hint compacts at ~967k', () => {
-        expect(resolveUsableContextWindow('claude-opus-4-7 [1M]', 200_000)).toBe(ONE_M_AUTOCOMPACT_TOKENS);
+    test('a 1M window from a display-name hint on a non-native-1M id compacts at ~967k', () => {
+        expect(resolveUsableContextWindow('claude-opus-4-6 [1M]', 200_000)).toBe(ONE_M_AUTOCOMPACT_TOKENS);
+    });
+
+    // Claude Code 2.1.334+: `auto` on a native-1M model is a 400K window
+    // that compacts at ~367K (docs, model-config).
+    test('a native-1M model on auto compacts at ~367k', () => {
+        expect(resolveUsableContextWindow('claude-opus-4-7 [1M]', 200_000)).toBe(AUTO_400K_COMPACT_TOKENS);
+        expect(resolveUsableContextWindow('claude-opus-5-5', 200_000, 1_000_000)).toBe(AUTO_400K_COMPACT_TOKENS);
+    });
+
+    test('a session already seen past 400K uncompacted keeps the ~967k point', () => {
+        expect(resolveUsableContextWindow('claude-opus-5-5', 200_000, 1_000_000, { raised: true })).toBe(ONE_M_AUTOCOMPACT_TOKENS);
     });
 
     test('honors a non-default config override as the window itself', () => {
@@ -270,11 +288,18 @@ describe('autoCompactWindow', () => {
         expect(autoCompactWindow(1_000_000, { CLAUDE_CODE_AUTO_COMPACT_WINDOW: 'lots' }, null).source).toBe('model-default');
     });
 
-    // The env var takes a plain token count only (docs, env-vars reference):
-    // `500k` reads as `500`, which then clamps to the documented 100K floor.
-    test('the env var is a plain integer: 500k reads as 500 and clamps to the floor', () => {
+    // Since Claude Code 2.1.304 the env var takes k/M suffixes, while a plain
+    // number is tokens (docs, model-config § Values and warnings: "200 means
+    // 200 tokens, which is then raised to the 100K minimum").
+    test('the env var takes k and M suffixes; a plain number is tokens', () => {
         expect(autoCompactWindow(1_000_000, { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '500k' }, null))
+            .toEqual({ tokens: 500_000, source: 'env' });
+        expect(autoCompactWindow(1_000_000, { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '1M' }, null))
+            .toEqual({ tokens: 1_000_000, source: 'env' });
+        expect(autoCompactWindow(1_000_000, { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '200' }, null))
             .toEqual({ tokens: 100_000, source: 'env' });
+        expect(parseWindowEnv('0.5M')).toBe(500_000);
+        expect(parseWindowEnv('lots')).toBeNull();
     });
 
     test('env and settings values clamp to [100K, 1M] before the window cap', () => {
@@ -395,5 +420,75 @@ describe('contextPercent', () => {
     });
     test('handles zero window size', () => {
         expect(contextPercent(50_000, 0)).toBe(0);
+    });
+});
+
+// Claude Code 2.1.334+ (docs, model-config § Compaction near 400K on a 1M
+// model; settings-reference § modelSettings).
+describe('400K auto default and per-model sizes', () => {
+    const configDir = isolateAutoCompactEnv();
+    const writeSettings = (obj: unknown): void => {
+        fs.writeFileSync(path.join(configDir(), 'settings.json'), JSON.stringify(obj));
+    };
+
+    test('canonicalModelId strips [1m], dates, provider prefixes and versions', () => {
+        expect(canonicalModelId('claude-opus-5-5[1m]')).toBe('claude-opus-5-5');
+        expect(canonicalModelId('claude-opus-4-7 [1M]')).toBe('claude-opus-4-7');
+        expect(canonicalModelId('claude-sonnet-4-5-20250929')).toBe('claude-sonnet-4-5');
+        expect(canonicalModelId('us.anthropic.claude-opus-4-7-v1:0')).toBe('claude-opus-4-7');
+        expect(canonicalModelId('claude-opus-4-7@20260101')).toBe('claude-opus-4-7');
+    });
+
+    test('isNative1MModel follows the documented list', () => {
+        for (const id of ['claude-fable-5-2', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-opus-4-7', 'claude-opus-5-5[1m]']) {
+            expect(isNative1MModel(id)).toBe(true);
+        }
+        for (const id of ['claude-opus-4-6', 'claude-sonnet-4-6[1m]', 'claude-haiku-4-5', 'claude-3-5-sonnet-20241022', 'my-gateway-model', undefined]) {
+            expect(isNative1MModel(id)).toBe(false);
+        }
+    });
+
+    test('auto on a native-1M model is ~367k; auto-compaction off keeps ~967k', () => {
+        expect(autoCompactWindow(1_000_000, {}, null, { model: 'claude-opus-5-5', modelSetting: null }))
+            .toEqual({ tokens: AUTO_400K_COMPACT_TOKENS, source: 'auto-400k' });
+        expect(autoCompactWindow(1_000_000, {}, null, { model: 'claude-opus-5-5', modelSetting: null, autoCompact: false }))
+            .toEqual({ tokens: ONE_M_AUTOCOMPACT_TOKENS, source: 'model-default' });
+        expect(autoCompactWindow(1_000_000, {}, null, { model: 'claude-opus-4-6', modelSetting: null }))
+            .toEqual({ tokens: ONE_M_AUTOCOMPACT_TOKENS, source: 'model-default' });
+        expect(autoCompactWindow(200_000, {}, null, { model: 'claude-opus-5-5', modelSetting: null }))
+            .toEqual({ tokens: 200_000, source: 'model-default' });
+    });
+
+    test('a modelSettings size beats the top-level setting; "auto" there beats it too', () => {
+        expect(autoCompactWindow(1_000_000, {}, 300_000, { model: 'claude-opus-5-5', modelSetting: 1_000_000 }))
+            .toEqual({ tokens: 1_000_000, source: 'model-settings' });
+        expect(autoCompactWindow(1_000_000, {}, 300_000, { model: 'claude-opus-5-5', modelSetting: 'auto' }))
+            .toEqual({ tokens: AUTO_400K_COMPACT_TOKENS, source: 'auto-400k' });
+        expect(autoCompactWindow(1_000_000, { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '500k' }, null, { model: 'claude-opus-5-5', modelSetting: 1_000_000 }))
+            .toEqual({ tokens: 500_000, source: 'env' });
+    });
+
+    test('reads modelSettings from settings.json, matching any form of the id', () => {
+        writeSettings({ autoCompactWindow: 300000, modelSettings: { 'claude-opus-5-5': { autoCompactWindow: 1000000 }, 'claude-fable-5-2': { autoCompactWindow: 'auto' } } });
+        expect(readModelAutoCompactSetting('claude-opus-5-5[1m]')).toBe(1_000_000);
+        expect(readModelAutoCompactSetting('claude-fable-5-2')).toBe('auto');
+        expect(readModelAutoCompactSetting('claude-sonnet-5-5')).toBeNull();
+        expect(resolveUsableContextWindow('claude-opus-5-5[1m]', 200_000, 1_000_000)).toBe(1_000_000);
+        expect(resolveUsableContextWindow('claude-fable-5-2', 200_000, 1_000_000)).toBe(AUTO_400K_COMPACT_TOKENS);
+        expect(resolveUsableContextWindow('claude-sonnet-5-5', 200_000, 1_000_000)).toBe(300_000);
+    });
+
+    test('autoCompactEnabled false in settings keeps ~967k for a native-1M model', () => {
+        writeSettings({ autoCompactEnabled: false });
+        expect(resolveAutoCompactWindow('claude-opus-5-5', 200_000, 1_000_000)).toEqual({ tokens: ONE_M_AUTOCOMPACT_TOKENS, source: 'model-default' });
+    });
+
+    test('exceeds400kAuto fires only past 400K on the auto 400K window, never on a compact boundary', () => {
+        const ctx = (n: number, boundary = false) => ({ inputTotal: n, outputTotal: 0, cached: 0, contextLength: n, ...(boundary ? { fromCompactBoundary: true as const } : {}) });
+        expect(exceeds400kAuto('auto-400k', ctx(410_000))).toBe(true);
+        expect(exceeds400kAuto('auto-400k', ctx(390_000))).toBe(false);
+        expect(exceeds400kAuto('auto-400k', ctx(410_000, true))).toBe(false);
+        expect(exceeds400kAuto('model-settings', ctx(900_000))).toBe(false);
+        expect(exceeds400kAuto('auto-400k', null)).toBe(false);
     });
 });
