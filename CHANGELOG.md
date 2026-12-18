@@ -6,6 +6,45 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.10.2]
+
+### Fixed
+
+- **Context meter follows Claude Code's 400K auto default.** Since Claude Code
+  2.1.334, sessions on current native-1M models (Fable, Sonnet 5 and later,
+  Haiku 5.5, Opus 4.7 and later) compact near 400K by default (about 367K), not
+  near 1M. ctx% was still measured against about 967K, so it read about 38%
+  when compaction was due and no context threshold fired. It is now measured
+  against about 367K for those models. A session seen past 400K tokens without
+  a compaction is on a larger window (the 400K default is still rolling out,
+  and resumed conversations past 400K, scheduled tasks and older Claude Code
+  versions run at 1M), so it switches to about 967K until its next compaction.
+  Behaviour change: such a session, with no size saved, gets its warn and
+  critical directives, and one context auto-save, early (critical at about
+  330K) before it switches; this can happen once per compaction cycle.
+  `/autocompact 1M` or `CLAUDE_CODE_AUTO_COMPACT_WINDOW=1M` avoids it.
+- **Sizes saved by `/autocompact` are read.** Claude Code saves them per model
+  under `modelSettings`; they were ignored. They are now read from the
+  project-local, project and user settings files, in that order: the first file
+  that names the model or sets a size for all models decides, and in one file
+  the model's entry wins, `"auto"` included. Managed settings are not read.
+- **A saved or env window is measured where Claude Code compacts, about 33K
+  below it.** `/autocompact 1M` reads 100% at about 967K, not 1M. The 33K is
+  documented for 400K and 1M windows and assumed for other sizes.
+- `CLAUDE_CODE_AUTO_COMPACT_WINDOW` accepts `k`/`M` suffixes as Claude Code
+  does (`1M`, `500k`; `1M` used to be read as 100K), and a value that is not a
+  size is ignored instead of being read as the 100K minimum.
+- `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` is honoured: compaction at that percentage
+  of the window when that is earlier, and a 1M default window on native-1M
+  models.
+
+### Changed
+
+- `doctor` lists the saved auto-compact windows it finds, with their files, and
+  what a hook cannot see (the `--autocompact` flag, managed and server-managed
+  settings, a `--settings` file); set `CLAUDE_CODE_AUTO_COMPACT_WINDOW` to tell
+  pacekeeper about those.
+
 ## [0.10.1]
 
 ### Changed
