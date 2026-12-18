@@ -81,20 +81,26 @@ function buildSavePrompt(cwd: string): void {
         '## Goal',
         '<the user\'s request in their own words, quoted verbatim; on later saves in this lane copy the lane goal verbatim — progress goes under Status>',
         '',
+        '## Constraints',
+        '<rules and limits the user set, in their words; or "none">',
+        '',
         '## Status',
-        '<where we are in the plan; bullet list of completed steps>',
+        '<where we are in the plan; bullet list of completed steps; mark UNVERIFIED: (and how to check it) only what no tool result this session showed>',
         '',
         '## In flight',
-        '<the exact step interrupted, with enough detail for fresh-session resume>',
+        '<the exact step interrupted, with enough detail for fresh-session resume; for each open step, what it depends on or is blocked by>',
         '',
         '## Next',
-        '<the next concrete step>',
+        '<the next concrete step, and what it waits on>',
+        '',
+        '## Decisions',
+        '<current decisions and settings with their values, what each replaced, and approaches rejected (do not retry)>',
         '',
         '## Open questions',
-        '<anything blocked on user input; or "none">',
+        '<every question still open for the user, and answered ones with the answer; or "none">',
         '',
         '## References',
-        '- <plan/PR/issue/related-file>'
+        '- <every file, branch, PR, issue, doc, command or URL the work depends on, and what it is for>'
     ].join('\n');
     process.stdout.write(tpl);
     process.stderr.write(`\nFill in the template above and re-invoke with --body or via the /cc-pacekeeper:checkpoint skill in cwd ${cwd}.\n`);

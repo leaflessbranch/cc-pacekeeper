@@ -496,3 +496,48 @@ describe('save: root anchored from the session transcript', () => {
         }
     });
 });
+
+describe('save: template without a body', () => {
+    const TEMPLATE = [
+        '## Goal',
+        '<the user\'s request in their own words, quoted verbatim; on later saves in this lane copy the lane goal verbatim — progress goes under Status>',
+        '',
+        '## Constraints',
+        '<rules and limits the user set, in their words; or "none">',
+        '',
+        '## Status',
+        '<where we are in the plan; bullet list of completed steps; mark UNVERIFIED: (and how to check it) only what no tool result this session showed>',
+        '',
+        '## In flight',
+        '<the exact step interrupted, with enough detail for fresh-session resume; for each open step, what it depends on or is blocked by>',
+        '',
+        '## Next',
+        '<the next concrete step, and what it waits on>',
+        '',
+        '## Decisions',
+        '<current decisions and settings with their values, what each replaced, and approaches rejected (do not retry)>',
+        '',
+        '## Open questions',
+        '<every question still open for the user, and answered ones with the answer; or "none">',
+        '',
+        '## References',
+        '- <every file, branch, PR, issue, doc, command or URL the work depends on, and what it is for>'
+    ].join('\n');
+
+    test('prints the tested template and exits 2', () => {
+        const home = fs.mkdtempSync(path.join(os.tmpdir(), 'pace-home-'));
+        fs.mkdirSync(FIXTURE_BASE, { recursive: true });
+        const proj = fs.mkdtempSync(path.join(FIXTURE_BASE, 'template-'));
+        try {
+            execFileSync('git', ['init', '-q', '-b', 'main', proj]);
+            const res = spawnSync('bun', ['run', '--silent', CLI, 'save', '--name', 'lane'], {
+                cwd: proj, input: '', encoding: 'utf8', env: { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: path.join(home, '.claude') }
+            });
+            expect(res.status).toBe(2);
+            expect(res.stdout).toBe(TEMPLATE);
+        } finally {
+            fs.rmSync(home, { recursive: true, force: true });
+            fs.rmSync(proj, { recursive: true, force: true });
+        }
+    });
+});
