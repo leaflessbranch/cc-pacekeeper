@@ -10,7 +10,7 @@ const TICK = path.join(import.meta.dir, '..', 'tick.ts');
 // The developer's own cache-TTL settings would switch keepalive off.
 function isolatedEnv(home: string): Record<string, string | undefined> {
     const env: Record<string, string | undefined> = { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: path.join(home, '.claude') };
-    for (const k of ['DISABLE_PROMPT_CACHING', 'FORCE_PROMPT_CACHING_5M', 'CLAUDE_CODE_PROMPT_CACHE_TTL', 'ENABLE_PROMPT_CACHING_1H', 'CLAUDE_PROJECT_DIR']) delete env[k];
+    for (const k of ['DISABLE_PROMPT_CACHING', 'FORCE_PROMPT_CACHING_5M', 'CLAUDE_CODE_PROMPT_CACHE_TTL', 'ENABLE_PROMPT_CACHING_1H', 'CLAUDE_PROJECT_DIR', 'CLAUDE_CODE_SESSION_ATTENDED']) delete env[k];
     return env;
 }
 
@@ -24,10 +24,10 @@ function isolatedEnv(home: string): Record<string, string | undefined> {
  */
 const MARKER = '[pacekeeper-keepalive]';
 
-function runTick(home: string, payload: Record<string, unknown>): string {
+function runTick(home: string, payload: Record<string, unknown>, env: Record<string, string> = {}): string {
     const res = spawnSync('bun', ['run', TICK], {
         input: JSON.stringify(payload),
-        env: isolatedEnv(home),
+        env: { ...isolatedEnv(home), ...env },
         encoding: 'utf8'
     });
     return res.stdout ?? '';
@@ -271,12 +271,15 @@ describe('keepalive ping transparency', () => {
             'sess-1': { sessionStartedAt: idleStart - 60_000, lastEventAt: idleStart }
         }));
 
-        const out = runTick(home, {
+        const payload = {
             session_id: 'sess-1',
             hook_event_name: 'UserPromptSubmit',
             cwd: path.join(home, 'proj'),
             prompt: wake(`Background command "${WAITER_DESCRIPTION}" completed (exit code 0)`)
-        });
+        };
+        // Not in an unattended run, which would stay open for the new waiter.
+        expect(runTick(home, payload, { CLAUDE_CODE_SESSION_ATTENDED: '0' })).not.toContain('run_in_background');
+        const out = runTick(home, payload);
 
         expect(out).not.toContain('were away');
         expect(out).toContain('keepalive turn');

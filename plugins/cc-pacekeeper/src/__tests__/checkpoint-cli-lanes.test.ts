@@ -358,17 +358,57 @@ describe('save: goal lock', () => {
         // 50_000 / 200_000 = 25%, as long as the developer's own window
         // overrides stay out of it.
         const prevWindow = process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
+        const prevPct = process.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE;
+        const prevProject = process.env.CLAUDE_PROJECT_DIR;
+        const prevDisable = process.env.DISABLE_AUTO_COMPACT;
         process.env.CLAUDE_CONFIG_DIR = cfgDir;
         delete process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
+        delete process.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE;
+        delete process.env.CLAUDE_PROJECT_DIR;
+        delete process.env.DISABLE_AUTO_COMPACT;
         try {
             await save(['--name', 'lane', '--session-id', 'sid-9', '--body-file', bodyFile('## Goal\nG\n')]);
         } finally {
             if (prev === undefined) delete process.env.CLAUDE_CONFIG_DIR; else process.env.CLAUDE_CONFIG_DIR = prev;
             if (prevWindow !== undefined) process.env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = prevWindow;
+            if (prevPct !== undefined) process.env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE = prevPct;
+            if (prevProject !== undefined) process.env.CLAUDE_PROJECT_DIR = prevProject;
+            if (prevDisable !== undefined) process.env.DISABLE_AUTO_COMPACT = prevDisable;
         }
         const saved = listActive(CWD, CHECKPOINT_DIR)[0]!;
         expect(saved.frontmatter.session_id).toBe('sid-9');
         expect((saved.frontmatter.meters as Record<string, unknown>).context_pct).toBe(25);
+    });
+
+    /** Save with a transcript of `tokens` on `model`, window env isolated; returns context_pct. */
+    async function savedContextPct(tokens: number, model: string, projectSettings?: unknown): Promise<unknown> {
+        const cfgDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pace-cfg-'));
+        cleanups.push(cfgDir);
+        const transcript = path.join(cfgDir, 't.jsonl');
+        fs.writeFileSync(transcript, JSON.stringify({ type: 'assistant', message: { model, usage: { input_tokens: tokens } } }) + '\n');
+        if (projectSettings) {
+            fs.mkdirSync(path.join(CWD, '.claude'), { recursive: true });
+            fs.writeFileSync(path.join(CWD, '.claude', 'settings.local.json'), JSON.stringify(projectSettings));
+        }
+        const keys = ['CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_AUTO_COMPACT_WINDOW', 'CLAUDE_AUTOCOMPACT_PCT_OVERRIDE', 'CLAUDE_PROJECT_DIR', 'DISABLE_AUTO_COMPACT', 'DISABLE_COMPACT', 'CLAUDE_CODE_REMOTE', 'CLAUDE_CODE_DISABLE_1M_CONTEXT'];
+        const prev = Object.fromEntries(keys.map(k => [k, process.env[k]]));
+        for (const k of keys) delete process.env[k];
+        process.env.CLAUDE_CONFIG_DIR = cfgDir;
+        try {
+            await save(['--name', 'lane', '--transcript-path', transcript, '--body-file', bodyFile('## Goal\nG\n')]);
+        } finally {
+            for (const k of keys) { if (prev[k] === undefined) delete process.env[k]; else process.env[k] = prev[k]; }
+        }
+        return (listActive(CWD, CHECKPOINT_DIR)[0]!.frontmatter.meters as Record<string, unknown>).context_pct;
+    }
+
+    test('a reading past 400K on the 400K default is saved against 967K, like the hooks', async () => {
+        expect(await savedContextPct(300_000, 'claude-opus-5-5[1m]')).toBe(82);   // 300K of 367K
+        expect(await savedContextPct(410_000, 'claude-opus-5-5[1m]')).toBe(42);   // raised: 410K of 967K
+    });
+
+    test('a window saved in the project settings is read from the project root', async () => {
+        expect(await savedContextPct(200_000, 'claude-opus-5-5[1m]', { autoCompactWindow: '500k' })).toBe(43);   // 200K of 467K
     });
 });
 
@@ -454,5 +494,84 @@ describe('save: root anchored from the session transcript', () => {
             fs.rmSync(elsewhere, { recursive: true, force: true });
             fs.rmSync(proj, { recursive: true, force: true });
         }
+    });
+});
+
+describe('save: template without a body', () => {
+    const TEMPLATE = [
+        '## Goal',
+        '<the user\'s request in their own words, quoted verbatim; on later saves in this lane copy the lane goal verbatim — progress goes under Status>',
+        '',
+        '## Constraints',
+        '<rules and limits the user set, in their words; or "none">',
+        '',
+        '## Status',
+        '<where we are in the plan; bullet list of completed steps; mark UNVERIFIED: (and how to check it) only what no tool result this session showed>',
+        '',
+        '## In flight',
+        '<the exact step interrupted, with enough detail for fresh-session resume; for each open step, what it depends on or is blocked by>',
+        '',
+        '## Next',
+        '<the next concrete step, and what it waits on>',
+        '',
+        '## Decisions',
+        '<current decisions and settings with their values, what each replaced, and approaches rejected (do not retry)>',
+        '',
+        '## Open questions',
+        '<every question still open for the user, and answered ones with the answer; or "none">',
+        '',
+        '## References',
+        '- <every file, branch, PR, issue, doc, command or URL the work depends on, and what it is for>'
+    ].join('\n');
+
+    test('prints the tested template and exits 2', () => {
+        const home = fs.mkdtempSync(path.join(os.tmpdir(), 'pace-home-'));
+        fs.mkdirSync(FIXTURE_BASE, { recursive: true });
+        const proj = fs.mkdtempSync(path.join(FIXTURE_BASE, 'template-'));
+        try {
+            execFileSync('git', ['init', '-q', '-b', 'main', proj]);
+            const res = spawnSync('bun', ['run', '--silent', CLI, 'save', '--name', 'lane'], {
+                cwd: proj, input: '', encoding: 'utf8', env: { ...process.env, HOME: home, CLAUDE_CONFIG_DIR: path.join(home, '.claude') }
+            });
+            expect(res.status).toBe(2);
+            expect(res.stdout).toBe(TEMPLATE);
+        } finally {
+            fs.rmSync(home, { recursive: true, force: true });
+            fs.rmSync(proj, { recursive: true, force: true });
+        }
+    });
+});
+
+describe('peek: the printed body respects resume_budget_chars', () => {
+    const bigBody = (): string => `## Goal\nG\n\n## Status\n${Array.from({ length: 600 }, (_, i) => `- step ${i} ${'z'.repeat(60)}`).join('\n')}\n\n## Next\nDo the next thing.\n`;
+    const printed = (out: string): string => out.slice(out.indexOf('\n\n') + 2, out.indexOf('\n=== End checkpoint ==='));
+
+    test('a 40K checkpoint prints within the default and within a configured budget', () => {
+        saveCheckpoint({ cwd: CWD, checkpointDirName: CHECKPOINT_DIR, frontmatter: { name: 'big' }, body: bigBody() });
+        expect(bigBody().length).toBeGreaterThan(40_000);
+
+        const out = captureStdout(() => verbPeek(parseArgs(['peek', 'big']), CWD, cfg));
+        expect(printed(out).length).toBeLessThanOrEqual(cfg.checkpoint.resume_budget_chars + 1);
+        expect(printed(out)).toContain('Do the next thing.');
+
+        const small = { ...cfg, checkpoint: { ...cfg.checkpoint, resume_budget_chars: 5_000 } };
+        const out2 = captureStdout(() => verbPeek(parseArgs(['peek', 'big']), CWD, small));
+        expect(printed(out2).length).toBeLessThanOrEqual(5_001);
+        expect(printed(out2)).toContain('Do the next thing.');
+        expect(out2).toContain('Not shown to keep this view short');
+    });
+});
+
+describe('resume: the File line names where the file is now', () => {
+    test('the printed path exists and is the archived one', () => {
+        saveCheckpoint({ cwd: CWD, checkpointDirName: CHECKPOINT_DIR, frontmatter: { name: 'lane' }, body: '## Goal\nG\n' });
+        const original = listActive(CWD, CHECKPOINT_DIR)[0]!.path;
+        const out = captureStdout(() => verbResume(parseArgs(['resume', 'lane']), CWD, cfg));
+        const printed = /^File: (.*)$/m.exec(out)![1]!;
+        expect(printed).not.toBe(original);
+        expect(fs.existsSync(printed)).toBe(true);
+        expect(printed).toContain(`${path.sep}archive${path.sep}`);
+        expect(out).toContain(`moved to: ${printed}`);
+        expect(fs.existsSync(original)).toBe(false);
     });
 });

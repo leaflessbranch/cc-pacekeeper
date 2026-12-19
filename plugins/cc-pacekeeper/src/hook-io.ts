@@ -6,6 +6,8 @@ const HookStdinSchema = z.object({
     cwd: z.string().optional(),
     hook_event_name: z.string().optional(),
     source: z.string().optional(),
+    // SessionEnd only: why the session ended ('clear', 'logout', 'other', ...).
+    reason: z.string().optional(),
     tool_name: z.string().optional(),
     // UserPromptSubmit carries the submitted prompt text. Used to recognize
     // keepalive pings so they don't count as user activity.
@@ -72,6 +74,18 @@ export function emitAdditionalContext(eventName: string, text: string): void {
     if (!text || text.trim() === '') {
         process.stdout.write('{}');
         return;
+    }
+    // Claude Code turns anything over 10,000 characters into a file path and a
+    // preview; this guard is the last resort, the builders keep their own
+    // budgets. Only text that would exceed the limit (less a small margin) is cut.
+    const NOTE = '\n[pacekeeper: cut to fit the 10,000-character hook limit]';
+    const MAX = 9_950;
+    if (text.length > MAX) {
+        const room = MAX - NOTE.length;
+        // A line break near the limit, else a space, else a hard cut: one long line must not lose its text.
+        let cut = text.lastIndexOf('\n', room);
+        if (cut < room - 1500) cut = text.lastIndexOf(' ', room);
+        text = text.slice(0, cut >= room - 1500 ? cut : room) + NOTE;
     }
     process.stdout.write(JSON.stringify({
         hookSpecificOutput: {

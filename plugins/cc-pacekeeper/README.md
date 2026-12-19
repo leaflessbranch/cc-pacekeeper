@@ -10,7 +10,7 @@ Usage-limit awareness for Claude Code. The plugin feeds your context window %, 5
 
 - **A status line Claude can see.** Context % (measured against Claude Code's real auto-compact point), 5-hour block %, and weekly limits (all models, Sonnet-only, Opus-only), with time to each reset.
 - **Threshold directives.** When a meter crosses a warning level, Claude pauses, tells you, and offers to checkpoint. It also knows whether you have extra-usage credits.
-- **Resumable checkpoints.** `/cc-pacekeeper:checkpoint save | resume | list` writes Markdown files to your project's `.claude-checkpoints/`, organised in lanes (one per branch by default). After a compaction, this session's checkpoint is re-injected automatically.
+- **Resumable checkpoints.** `/cc-pacekeeper:checkpoint save | resume | list` writes Markdown files to your project's `.claude-checkpoints/`, organised in lanes (one per branch by default). After a compaction, this session's checkpoint is re-injected; after /clear, the fresh session is told to resume it.
 - **Unattended renewal.** Near the end of a 5-hour block, Claude saves a checkpoint and schedules a wake-up for just after the reset. Subagents get a budget and hand off cleanly instead of burning the block.
 - **Away awareness (Linux).** If you step away, Claude routes substantive replies to a channel you choose, and keeps the prompt cache warm while work is pending.
 - **Worktrees.** `/cc-pacekeeper:worktree list | new | cleanup`, with live-session and uncommitted-change checks.

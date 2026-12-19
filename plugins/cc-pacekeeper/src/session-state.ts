@@ -73,7 +73,17 @@ const SessionEntrySchema = z.object({
     // current away episode. Set on emit; cleared when a tick sees presence
     // back online. Injected once per episode because it is a STANDING
     // instruction, not a per-turn action.
-    awayRouteSurfaced: z.boolean().optional()
+    awayRouteSurfaced: z.boolean().optional(),
+    // The canonical id (`canonicalModelId`) of the model this session was seen
+    // running past 400K tokens on without compacting while its window resolved
+    // to the 400K `auto` default: the session is really on a larger window (a resume already past 400K, a
+    // scheduled task, an older Claude Code, a size saved only to a claude.ai
+    // account), so the 1M compaction point applies. Cleared on compaction.
+    autoWindowRaised: z.string().optional(),
+    // The one-line "window switched to ~967K" note, waiting for a tick that is
+    // not a Stop (a Stop that carries context re-opens the turn). 'after-critical'
+    // when a context-critical notice had been sent before the switch.
+    windowRaisedNote: z.enum(['plain', 'after-critical']).optional()
 });
 
 export type SessionEntry = z.infer<typeof SessionEntrySchema>;

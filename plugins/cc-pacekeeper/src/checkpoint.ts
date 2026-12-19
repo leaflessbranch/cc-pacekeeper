@@ -68,6 +68,13 @@ function ensureDir(dir: string): void {
  * arrays of strings, nested objects one level deep). We avoid pulling a full
  * YAML lib for this; the format is fully ours to produce.
  */
+function readsAsNonString(v: string): boolean {
+    return v === 'true' || v === 'false' || v === 'null' || /^-?\d+(\.\d+)?$/.test(v);
+}
+
+/** Frontmatter fields that are text; an older file may hold them unquoted (`name: 4821`), which parses as a number. */
+const STRING_FIELDS = ['created_at', 'name', 'session_id', 'trigger', 'project_root', 'git_branch', 'git_head', 'worktree', 'discard_reason', 'resumed_at', 'resumed_by_session', 'wake_at', 'wake_prompt'];
+
 function emitYaml(obj: Record<string, unknown>, indent = ''): string {
     const lines: string[] = [];
     for (const [key, value] of Object.entries(obj)) {
@@ -76,7 +83,8 @@ function emitYaml(obj: Record<string, unknown>, indent = ''): string {
             lines.push(`${indent}${key}: null`);
         } else if (typeof value === 'string') {
             // Quote if contains : or starts with special chars; otherwise emit bare.
-            const needsQuoting = /[:#&*!|>%@`,{}[\]]/.test(value) || /^\s|\s$/.test(value);
+            // Also quote a string the parser would read back as another type (a branch named 4821 or true).
+            const needsQuoting = /[:#&*!|>%@`,{}[\]]/.test(value) || /^\s|\s$/.test(value) || readsAsNonString(value);
             lines.push(`${indent}${key}: ${needsQuoting ? JSON.stringify(value) : value}`);
         } else if (typeof value === 'number' || typeof value === 'boolean') {
             lines.push(`${indent}${key}: ${String(value)}`);
@@ -273,6 +281,10 @@ export function readCheckpoint(filePath: string): Checkpoint | null {
     const m = /^---\n([\s\S]*?)\n---\n?([\s\S]*)$/.exec(raw);
     if (!m) return null;
     const fmObj = parseYaml(m[1] ?? '');
+    for (const k of STRING_FIELDS) {
+        const v = fmObj[k];
+        if (typeof v === 'number' || typeof v === 'boolean' || v === null) fmObj[k] = String(v);
+    }
     const fm = fmObj as unknown as CheckpointFrontmatter;
     if (!fm.status || !fm.created_at) return null;
     let mtimeMs = 0;
