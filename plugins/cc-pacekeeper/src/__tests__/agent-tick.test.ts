@@ -62,6 +62,13 @@ function runTick(payload: Record<string, unknown>, extraEnv: Record<string, stri
     };
     // The developer's own auto-compact window override must not steer ctx% here.
     delete env.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
+    delete env.CLAUDE_AUTOCOMPACT_PCT_OVERRIDE;
+    delete env.CLAUDE_PROJECT_DIR;
+    delete env.CLAUDE_CODE_REMOTE;
+    delete env.DISABLE_COMPACT;
+    // A test that wants it sets it through extraEnv; the developer's own must not leak in.
+    if (!('DISABLE_AUTO_COMPACT' in extraEnv)) delete env.DISABLE_AUTO_COMPACT;
+    if (!('CLAUDE_PID' in extraEnv)) delete env.CLAUDE_PID;
     const res = spawnSync('bun', ['run', '--silent', TICK], {
         input: JSON.stringify({ cwd: path.join(HOME, 'proj'), ...payload }),
         env,
@@ -283,6 +290,11 @@ describe('subagent branches', () => {
         expect(entry?.blockPctAtStart).toBe(80);
     });
 
+    test('with no usage data the contract does not open with a bare status line', () => {
+        const out = runTick({ session_id: newSid(), hook_event_name: 'SubagentStart', agent_id: 'ag-n' });
+        expect(out).toContain('"additionalContext":"[pacekeeper] Budget contract');
+    });
+
     test('subagent PreToolUse gets the compact tick line with the baked pause point, no ctx', () => {
         writeUsage(45);
         const sid = newSid();
@@ -301,6 +313,60 @@ describe('subagent branches', () => {
         const out = runTick({ session_id: sid, hook_event_name: 'PreToolUse', tool_name: 'Read', agent_id: 'ag-u' });
         expect(out).toContain('PAUSED-BUDGET ag-u');
         expect(out).toContain('handoffs write ag-u');
+    });
+
+    // A subagent hook's transcript_path is the PARENT's: its context is not
+    // the subagent's, so it must neither pause the agent nor appear in its line.
+    describe('the parent transcript is not the subagent context', () => {
+        const bigParent = (): string => {
+            const p = path.join(HOME, 'parent.jsonl');
+            fs.writeFileSync(p, JSON.stringify({
+                type: 'assistant',
+                message: { model: 'claude-opus-5-5', usage: { input_tokens: 340_000 } }
+            }) + '\n');
+            return p;
+        };
+        const oneM = { context_window: { context_window_size: 1_000_000 } };
+
+        test('the main thread at 340K on a 1M model is critical (the premise)', () => {
+            writeUsage(20);
+            const out = runTick({ session_id: newSid(), hook_event_name: 'PreToolUse', tool_name: 'Read', transcript_path: bigParent(), ...oneM });
+            expect(out).toContain('Context window at critical');
+        });
+
+        test('a subagent PreToolUse is not paused by it and shows no ctx', () => {
+            writeUsage(20);
+            const sid = newSid();
+            const tp = bigParent();
+            runTick({ session_id: sid, hook_event_name: 'SubagentStart', agent_id: 'ag-p', transcript_path: tp, ...oneM });
+            const out = runTick({ session_id: sid, hook_event_name: 'PreToolUse', tool_name: 'Read', agent_id: 'ag-p', transcript_path: tp, ...oneM });
+            expect(out).not.toContain('PAUSED-BUDGET');
+            expect(out).toContain('5h 20%');
+            expect(out).not.toContain('ctx');
+        });
+
+        test('the SubagentStart contract does not carry the parent ctx', () => {
+            writeUsage(20);
+            const out = runTick({ session_id: newSid(), hook_event_name: 'SubagentStart', agent_id: 'ag-q', transcript_path: bigParent(), ...oneM });
+            expect(out).toContain('Budget contract');
+            expect(out).not.toContain('ctx');
+        });
+
+        test('the 5h and weekly meters still pause a subagent', () => {
+            const sid = newSid();
+            const tp = bigParent();
+            writeUsage(86);
+            runTick({ session_id: sid, hook_event_name: 'SubagentStart', agent_id: 'ag-r', transcript_path: tp, ...oneM });
+            expect(runTick({ session_id: sid, hook_event_name: 'PreToolUse', tool_name: 'Read', agent_id: 'ag-r', transcript_path: tp, ...oneM }))
+                .toContain('PAUSED-BUDGET ag-r');
+            fs.writeFileSync(path.join(HOME, '.cache', 'cc-pacekeeper', 'usage.json'), JSON.stringify({
+                sessionUsage: 10, sessionResetAt: new Date(Date.now() + 3 * 3600_000).toISOString(),
+                weeklyUsage: 99, weeklyResetAt: new Date(Date.now() + 2 * 86400_000).toISOString(), fetchedAt: Date.now()
+            }));
+            runTick({ session_id: sid, hook_event_name: 'SubagentStart', agent_id: 'ag-w', transcript_path: tp, ...oneM });
+            expect(runTick({ session_id: sid, hook_event_name: 'PreToolUse', tool_name: 'Read', agent_id: 'ag-w', transcript_path: tp, ...oneM }))
+                .toContain('PAUSED-BUDGET ag-w');
+        });
     });
 
     test('SubagentStop accumulates the burn delta into the main entry', () => {
@@ -442,6 +508,51 @@ describe('SessionStart(compact) re-orientation', () => {
         expect(ctx).not.toMatch(/ctx (8|9)\d%/);
     });
 
+    test('a 16K checkpoint in the new template\'s order keeps Next and In flight, and the whole injection stays under 10,000', () => {
+        const sid = newSid();
+        writeUsage(40);
+        const transcript = writeCompactedTranscript();
+        runTick({ session_id: sid, hook_event_name: 'UserPromptSubmit', prompt: 'hi', transcript_path: transcript });
+        const row = (n: number) => `- completed step ${n} ${'s'.repeat(70)}\n`;
+        const body = [
+            '## Goal\nFinish the migration\n',
+            '## Constraints\nNo ETAs.\n',
+            `## Status\n${Array.from({ length: 110 }, (_, i) => row(i)).join('')}`,
+            '## In flight\nEditing src/migrate.ts: the second half of the rewrite is half done.\n',
+            '## Next\nNEXT-STEP-MARKER run the migration against the staging copy.\n',
+            `## Decisions\n${Array.from({ length: 80 }, (_, i) => `- decision ${i} ${'d'.repeat(70)}\n`).join('')}`,
+            '## Open questions\nnone\n',
+            '## References\n- src/migrate.ts: the file being rewritten\n'
+        ].join('\n');
+        expect(body.length).toBeGreaterThan(15_000);
+        expect(body.indexOf('## In flight')).toBeGreaterThan(8_500);
+        saveCheckpoint({ cwd: path.join(HOME, 'proj'), checkpointDirName: '.claude-checkpoints', frontmatter: { name: 'lane' }, body });
+        const out = runTick({ session_id: sid, hook_event_name: 'SessionStart', source: 'compact', transcript_path: transcript });
+        const ctx = JSON.parse(out).hookSpecificOutput.additionalContext as string;
+        expect(ctx).toContain('## Next\nNEXT-STEP-MARKER run the migration against the staging copy.');
+        expect(ctx).toContain('## In flight');
+        expect(ctx).toContain('[shortened; full text in .claude-checkpoints/');
+        expect(ctx.length).toBeLessThan(10_000);
+    });
+
+    test('a 60K checkpoint with ten pending handoffs stays under 10,000', () => {
+        const sid = newSid();
+        writeUsage(40);
+        const transcript = writeCompactedTranscript();
+        runTick({ session_id: sid, hook_event_name: 'UserPromptSubmit', prompt: 'hi', transcript_path: transcript });
+        for (let i = 0; i < 10; i++) {
+            writeHandoff({ cwd: path.join(HOME, 'proj'), checkpointDirName: '.claude-checkpoints', agentId: `agent-${i}-${'a'.repeat(20)}`, agentType: 'general-purpose', trigger: 'budget', body: 'b' });
+        }
+        const body = `## Goal\nG\n\n## Status\n${'- status line '.repeat(5000)}\n\n## Next\nNEXT-STEP-MARKER\n`;
+        expect(body.length).toBeGreaterThan(60_000);
+        saveCheckpoint({ cwd: path.join(HOME, 'proj'), checkpointDirName: '.claude-checkpoints', frontmatter: { name: 'lane' }, body });
+        const out = runTick({ session_id: sid, hook_event_name: 'SessionStart', source: 'compact', transcript_path: transcript });
+        const ctx = JSON.parse(out).hookSpecificOutput.additionalContext as string;
+        expect(ctx).toContain('NEXT-STEP-MARKER');
+        expect(ctx).toContain('10 paused subagent handoff');
+        expect(ctx.length).toBeLessThan(10_000);
+    });
+
     /** HOME/proj as a git repo with a linked worktree at HOME/proj/.worktrees/wt. */
     function projectWithWorktree(): { proj: string; wt: string } {
         // NOT under HOME: everything below the tmpdir is an unsafe root, which
@@ -564,5 +675,138 @@ describe('SessionStart(compact) re-orientation', () => {
         expect(ctx).toContain('Active checkpoint found');
         expect(ctx).toContain('checkpoint resume');
         expect(ctx).not.toContain('1. Run bun test');
+    });
+});
+
+describe('after /clear', () => {
+    const PROJ = () => path.join(HOME, 'proj');
+    const PID = { CLAUDE_PID: '4242' };
+    const BODY = '## Goal\nFinish the migration\n\n## Next\nSECRET-NEXT-STEP\n';
+
+    function saveLane(name: string, sessionId: string, createdAt?: string): void {
+        saveCheckpoint({
+            cwd: PROJ(), checkpointDirName: '.claude-checkpoints',
+            frontmatter: { name, session_id: sessionId, ...(createdAt ? { created_at: createdAt } : {}) }, body: BODY
+        });
+    }
+    function end(extra: Record<string, unknown> = {}, env: Record<string, string> = PID): string {
+        return runTick({ session_id: 'old-sid', hook_event_name: 'SessionEnd', reason: 'clear', ...extra }, env);
+    }
+    function start(env: Record<string, string> = PID): string {
+        const out = runTick({ session_id: newSid(), hook_event_name: 'SessionStart', source: 'clear' }, env);
+        return JSON.parse(out).hookSpecificOutput?.additionalContext ?? '';
+    }
+
+    test('the fresh session is told to resume the cleared session\'s checkpoint, once', () => {
+        writeUsage(40);
+        saveLane('work', 'old-sid');
+        expect(end()).toBe('{}');
+        const ctx = start();
+        expect(ctx).toContain('This session was cleared after checkpoint "work" was saved');
+        expect(ctx).toContain('pacekeeper-checkpoint resume work --session-id "$CLAUDE_CODE_SESSION_ID"');
+        expect(ctx).not.toContain('SECRET-NEXT-STEP');
+        expect(ctx).not.toContain('Finish the migration');
+        expect(start()).toContain('Active checkpoint found');
+    });
+
+    test('two active lanes: the directive names the one the cleared session saved', () => {
+        writeUsage(40);
+        saveLane('other', 'someone-else', '2026-12-18T10:00:00.000Z');
+        saveLane('mine', 'old-sid', '2026-12-18T09:00:00.000Z');
+        end();
+        const ctx = start();
+        expect(ctx).toContain('resume mine --session-id');
+        expect(ctx).not.toContain('resume other');
+    });
+
+    test.each([
+        ['no SessionEnd first', () => { /* nothing */ }, 'old-sid', PID, undefined],
+        ['SessionEnd with another reason', () => end({ reason: 'other' }), 'old-sid', PID, undefined],
+        ['a checkpoint stamped with another session', () => end(), 'other-sid', PID, undefined],
+        ['a checkpoint with a blank session_id line', () => end(), '', PID, undefined],
+        ['resume_after_clear false', () => end(), 'old-sid', PID, { checkpoint: { resume_after_clear: false } }],
+        ['a SessionEnd that carries agent_id', () => end({ agent_id: 'sub-1' }), 'old-sid', PID, undefined],
+        ['a different CLAUDE_PID on the start', () => end(), 'old-sid', { CLAUDE_PID: '9999' }, undefined],
+        ['no CLAUDE_PID at all (same project)', () => end({}, {}), 'old-sid', {}, undefined],
+        ['a SessionEnd without a session id', () => runTick({ hook_event_name: 'SessionEnd', reason: 'clear' }, PID), '', PID, undefined]
+    ] as const)('the usual banner: %s', (_label, before, ckptSid, startEnv, config) => {
+        writeUsage(40);
+        if (config) {
+            fs.mkdirSync(path.join(HOME, '.config', 'cc-pacekeeper'), { recursive: true });
+            fs.writeFileSync(path.join(HOME, '.config', 'cc-pacekeeper', 'config.json'), JSON.stringify(config));
+        }
+        saveLane('work', ckptSid);
+        before();
+        const ctx = start(startEnv);
+        expect(ctx).toContain('Active checkpoint found');
+        expect(ctx).not.toContain('This session was cleared');
+        expect(ctx).not.toContain('SECRET-NEXT-STEP');
+    });
+
+    test('nothing is recorded for a project on the denylist', () => {
+        fs.mkdirSync(path.join(HOME, '.config', 'cc-pacekeeper'), { recursive: true });
+        fs.writeFileSync(path.join(HOME, '.config', 'cc-pacekeeper', 'config.json'), JSON.stringify({ project_denylist: [PROJ()] }));
+        expect(end()).toBe('{}');
+        expect(fs.existsSync(path.join(HOME, '.cache', 'cc-pacekeeper', 'clear-handoff.json'))).toBe(false);
+    });
+
+    test('only source "clear" takes the record; other starts leave it for the real clear', () => {
+        writeUsage(40);
+        saveLane('work', 'old-sid');
+        end();
+        for (const source of ['startup', 'resume', 'compact']) {
+            const out = runTick({ session_id: newSid(), hook_event_name: 'SessionStart', source }, PID);
+            expect(out).not.toContain('This session was cleared');
+        }
+        expect(start()).toContain('This session was cleared after checkpoint "work"');
+    });
+
+    test('the directive says work done after the save is not in the checkpoint', () => {
+        writeUsage(40);
+        saveLane('work', 'old-sid');
+        end();
+        expect(start()).toContain('Anything done after it was saved is not in it.');
+    });
+
+    test('a SessionEnd tick returns before any config or session-state work', () => {
+        expect(end()).toBe('{}');
+        expect(fs.existsSync(path.join(HOME, '.cache', 'cc-pacekeeper', 'session-state.json'))).toBe(false);
+        expect(fs.existsSync(path.join(HOME, '.config', 'cc-pacekeeper', 'config.json'))).toBe(false);
+        expect(fs.existsSync(path.join(HOME, '.cache', 'cc-pacekeeper', 'clear-handoff.json'))).toBe(true);
+    });
+
+    test('hooks.json wires SessionEnd to the tick with a 2 second timeout', () => {
+        const hooks = JSON.parse(fs.readFileSync(path.join(import.meta.dir, '..', '..', 'hooks', 'hooks.json'), 'utf8')).hooks;
+        expect(hooks.SessionEnd[0].hooks[0].command).toContain('bin/pacekeeper-tick');
+        expect(hooks.SessionEnd[0].hooks[0].timeout).toBe(2);
+    });
+});
+
+describe('checkpoint.resume_mode reaches the critical directive', () => {
+    function criticalDirective(config?: unknown): string {
+        writeUsage(40);
+        if (config) {
+            fs.mkdirSync(path.join(HOME, '.config', 'cc-pacekeeper'), { recursive: true });
+            fs.writeFileSync(path.join(HOME, '.config', 'cc-pacekeeper', 'config.json'), JSON.stringify(config));
+        }
+        return runTick({ session_id: newSid(), hook_event_name: 'PreToolUse', tool_name: 'Read', transcript_path: writeTranscript(190_000) });
+    }
+
+    test('"clear" gives the clear-mode text, and resume_after_clear picks its ending', () => {
+        const out = criticalDirective({ checkpoint: { resume_mode: 'clear' } });
+        expect(out).toContain('Context window at critical');
+        expect(out).toContain('save again');
+        expect(out).toContain('the fresh session is told to resume it');
+    });
+
+    test('"clear" with resume_after_clear false tells the user to resume by hand', () => {
+        const out = criticalDirective({ checkpoint: { resume_mode: 'clear', resume_after_clear: false } });
+        expect(out).toContain('then they run /cc-pacekeeper:checkpoint resume in the fresh session');
+    });
+
+    test('the default is the compact text', () => {
+        const out = criticalDirective();
+        expect(out).toContain('Context window at critical');
+        expect(out).not.toContain('save again');
     });
 });

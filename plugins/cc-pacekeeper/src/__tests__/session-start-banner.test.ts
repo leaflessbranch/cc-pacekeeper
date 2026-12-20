@@ -134,7 +134,7 @@ describe('buildPostCompactContext', () => {
         });
         const out = buildPostCompactContext(CWD, CHECKPOINT_DIR, since, SID);
         expect(out.length).toBeLessThan(POST_COMPACT_BODY_CAP + 1000);
-        expect(out).toContain('truncated');
+        expect(out).toContain('shortened');
         expect(out).toContain(CHECKPOINT_DIR);
     });
 
@@ -149,7 +149,7 @@ describe('buildPostCompactContext', () => {
         }
         const out = buildPostCompactContext(CWD, CHECKPOINT_DIR, since, SID);
         expect(out.length).toBeLessThan(POST_COMPACT_BODY_CAP + 1000);
-        expect(out).toContain('truncated');
+        expect(out).toContain('shortened');
         expect(out).toContain('agent-19');
     });
 
@@ -177,5 +177,21 @@ describe('buildPostCompactContext', () => {
         const out = buildPostCompactContext(CWD, CHECKPOINT_DIR, since, SID);
         expect(out).toContain('paused subagent handoff');
         expect(out).toContain('agent-42');
+    });
+});
+
+describe('the startup banner Goal line', () => {
+    test('a very long goal is cut at 300 characters with a marker, and the resume line survives', () => {
+        saveCheckpoint({ cwd: CWD, checkpointDirName: CHECKPOINT_DIR, frontmatter: { name: 'lane' }, body: `## Goal\n${'word '.repeat(2000)}\n` });
+        const out = buildSessionStartContext(CWD, CHECKPOINT_DIR);
+        const goal = /   Goal: (.*)/.exec(out)![1]!;
+        expect(goal.length).toBeLessThanOrEqual(300);
+        expect(goal).toContain('[…cut]');
+        expect(out).toContain('Run `/cc-pacekeeper:checkpoint resume`');
+    });
+
+    test('a short goal is untouched', () => {
+        saveCheckpoint({ cwd: CWD, checkpointDirName: CHECKPOINT_DIR, frontmatter: { name: 'lane' }, body: '## Goal\nShip it.\n' });
+        expect(buildSessionStartContext(CWD, CHECKPOINT_DIR)).toContain('   Goal: Ship it.\n');
     });
 });

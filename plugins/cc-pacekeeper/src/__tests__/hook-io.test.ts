@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { hookContextWindowSize, parseHookStdin } from '../hook-io';
+import { emitAdditionalContext, hookContextWindowSize, parseHookStdin } from '../hook-io';
 
 describe('parseHookStdin', () => {
     test('empty and malformed input parse to {}', () => {
@@ -38,5 +38,51 @@ describe('hookContextWindowSize', () => {
         expect(odd.hook_event_name).toBe('Stop');
         expect(hookContextWindowSize(odd)).toBeUndefined();
         expect(hookContextWindowSize(parseHookStdin(JSON.stringify({ context_window: { context_window_size: -5 } })))).toBeUndefined();
+    });
+});
+
+describe('emitAdditionalContext', () => {
+    function emitted(text: string): string {
+        const chunks: string[] = [];
+        const original = process.stdout.write.bind(process.stdout);
+        process.stdout.write = ((chunk: string) => { chunks.push(String(chunk)); return true; }) as typeof process.stdout.write;
+        try { emitAdditionalContext('SessionStart', text); } finally { process.stdout.write = original; }
+        return JSON.parse(chunks.join('')).hookSpecificOutput.additionalContext as string;
+    }
+
+    test('text over the limit is cut at a line break and marked, within the limit', () => {
+        const ctx = emitted('x\n'.repeat(8000));
+        expect(ctx.length).toBeLessThanOrEqual(9_950);
+        expect(ctx.length).toBeGreaterThan(9_800);
+        expect(ctx.endsWith('[pacekeeper: cut to fit the 10,000-character hook limit]')).toBe(true);
+        expect(ctx).toContain('x\n[pacekeeper: cut');
+    });
+
+    test('one long line with no line break keeps its start, cut at a space', () => {
+        const ctx = emitted('START ' + 'wordy '.repeat(5000));
+        expect(ctx.length).toBeLessThanOrEqual(9_950);
+        expect(ctx.startsWith('START wordy')).toBe(true);
+        expect(ctx.endsWith('[pacekeeper: cut to fit the 10,000-character hook limit]')).toBe(true);
+        expect(ctx).toContain('wordy\n[pacekeeper');
+    });
+
+    test('text with an early line break but a long second line keeps most of it', () => {
+        const ctx = emitted('head\n' + 'word '.repeat(5000));
+        expect(ctx.length).toBeGreaterThan(9_000);
+    });
+
+    test('text with no break at all is cut hard', () => {
+        const ctx = emitted('z'.repeat(20_000));
+        expect(ctx.length).toBeLessThanOrEqual(9_950);
+        expect(ctx.startsWith('zzzz')).toBe(true);
+    });
+
+    test('text up to 9,950 characters, which fits the limit, is written unchanged', () => {
+        for (const n of [9_000, 9_501, 9_950]) {
+            const text = 'y'.repeat(n);
+            expect(emitted(text)).toBe(text);
+        }
+        expect(emitted('y'.repeat(9_951)).length).toBeLessThanOrEqual(9_950);
+        expect(emitted('y'.repeat(9_951))).toContain('[pacekeeper: cut');
     });
 });

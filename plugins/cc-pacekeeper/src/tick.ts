@@ -1,6 +1,6 @@
 #!/usr/bin/env bun
 import { bootstrapConfigIfMissing, isProjectDenied, loadConfig, type Config } from './config';
-import { contextPercent, readAutoCompactEnabled, readContextTokens, readMostRecentModel, resolveUsableContextWindow } from './ctx-tokens';
+import { canonicalModelId, contextPercent, readAutoCompactEnabled, readContextTokens, readMostRecentModel, resolveSessionWindow } from './ctx-tokens';
 import { emitAdditionalContext, emitEmpty, hookContextWindowSize, readStdinJson, type HookStdin } from './hook-io';
 import { recordCrash } from './crash-log';
 import { lookupRoot } from './resolve-root';
@@ -31,6 +31,8 @@ import { isAway, isOnline } from './presence';
 import { fetchUsageData, readUsageCacheFile } from './vendor/usage-fetch';
 import type { UsageData } from './vendor/usage-types';
 import { fetchAndCacheMaxInputTokens, readCachedMaxInputTokens } from './model-info';
+import { budgetMarkdown } from './checkpoint-view';
+import { recordClear, takeClear } from './clear-handoff';
 import {
     effectivePause,
     formatPauseDirective,
@@ -70,6 +72,10 @@ function promptStartsWithMarker(prompt: string | undefined, marker: string): boo
     return (prompt ?? '').trimStart().startsWith(marker);
 }
 
+/** One line, on the tick where a session's window switches from ~367K to ~967K. */
+const WINDOW_RAISED_NOTE = '[pacekeeper] Context passed 400K without compacting, so this session is on a larger window: ctx is now measured against ~967K.';
+const WINDOW_RAISED_AFTER_CRITICAL = ' A context-critical notice sent earlier no longer applies.';
+
 async function main(): Promise<void> {
     const stdin = await readStdinJson();
     const event = stdin.hook_event_name ?? '';
@@ -83,6 +89,17 @@ async function main(): Promise<void> {
     // from being starved by (or clobbering) the main thread's shared session_id.
     const agentId = stdin.agent_id;
     const agentType = stdin.agent_type;
+
+    // SessionEnd has a 1.5 s budget that a hook's own timeout does not raise,
+    // so it returns before any usage, git or session-state work. The one config
+    // read (for the denylist) creates nothing and costs about one file read.
+    if (event === 'SessionEnd') {
+        if (agentId === undefined && stdin.reason === 'clear' && !isProjectDenied(cwd, loadConfig())) {
+            recordClear({ pid: process.env.CLAUDE_PID, sessionId: stdin.session_id ?? '', at: Date.now() });
+        }
+        emitEmpty();
+        return;
+    }
     const key = stateKey(sessionId, agentId);
     const isMainThread = agentId === undefined;
 
@@ -143,9 +160,15 @@ async function main(): Promise<void> {
     if (isMainThread && event === 'SessionStart') {
         // After a compaction the summary is all Claude has; hand it this
         // session's checkpoint body instead of a pointer to run `resume`.
-        sessionStartBlock = isCompactStart
-            ? buildPostCompactContext(lookupRootFor(cwd), cfg.checkpoint_dir_name, sessionEntry.sessionStartedAt, sessionId, nowMs)
-            : buildSessionStartContext(lookupRootFor(cwd), cfg.checkpoint_dir_name);
+        // After /clear: the checkpoint the cleared session saved, as a directive
+        // to resume it; anything else (or nothing found) is the usual banner.
+        const cleared = event === 'SessionStart' && stdin.source === 'clear' && cfg.checkpoint.resume_after_clear
+            ? takeClear({ pid: process.env.CLAUDE_PID, now: nowMs })
+            : null;
+        sessionStartBlock = (cleared && buildClearContext(lookupRootFor(cwd), cfg.checkpoint_dir_name, cleared.sessionId, nowMs))
+            || (isCompactStart
+                ? buildPostCompactContext(lookupRootFor(cwd), cfg.checkpoint_dir_name, sessionEntry.sessionStartedAt, sessionId, nowMs)
+                : buildSessionStartContext(lookupRootFor(cwd), cfg.checkpoint_dir_name));
         // One-time channel onboarding. SessionStart, not Stop: Stop fires every
         // turn-end, so the question would repeat all session. Not on a compact
         // start either — that is the same session, mid-work.
@@ -159,41 +182,73 @@ async function main(): Promise<void> {
     //    calls are a once-per-model context-window fetch on cache-miss (below)
     //    and, on SessionStart, a usage refetch when the cache is detectably
     //    stale (further below). ──
-    const rawCtx = stdin.transcript_path ? readContextTokens(stdin.transcript_path) : null;
-    // Claude Code fires SessionStart(compact) before it flushes the
-    // compact_boundary line (observed ~200 ms early). Until the boundary is the
-    // newest entry, the transcript still describes the discarded conversation,
-    // so on a compact start anything but a boundary reading is unknown.
-    const ctxTokens = isCompactStart && !rawCtx?.fromCompactBoundary ? null : rawCtx;
-    const model = stdin.model
-        ?? ctxTokens?.model
-        ?? (stdin.transcript_path ? readMostRecentModel(stdin.transcript_path) : null)
-        ?? undefined;
+    // A subagent hook's transcript_path is the PARENT's, so the parent's
+    // context is not the subagent's: agent ticks carry no ctx reading, and the
+    // window code below (model fetch, the 400K raise memory) is main-thread only.
+    let model: string | undefined;
+    let ctxPct: number | null = null;
+    let windowRaisedNote: string | null = null;
+    if (isMainThread) {
+        const rawCtx = stdin.transcript_path ? readContextTokens(stdin.transcript_path) : null;
+        // Claude Code fires SessionStart(compact) before it flushes the
+        // compact_boundary line (observed ~200 ms early). Until the boundary is the
+        // newest entry, the transcript still describes the discarded conversation,
+        // so on a compact start anything but a boundary reading is unknown.
+        const ctxTokens = isCompactStart && !rawCtx?.fromCompactBoundary ? null : rawCtx;
+        model = stdin.model
+            ?? ctxTokens?.model
+            ?? (stdin.transcript_path ? readMostRecentModel(stdin.transcript_path) : null)
+            ?? undefined;
 
-    // If we have a model id but no cached max_input_tokens yet, fetch it now so
-    // this tick reports an accurate context %. One accurate tick beats one wrong
-    // one, and the fetch happens at most once per model (the cache is eternal).
-    // This must run for every event, not just SessionStart: a model first seen
-    // mid-session (a model switch, or a resume/compact SessionStart that omits
-    // `model`) would otherwise stay on the 200k fallback for the rest of the
-    // session. The PostToolUse refresh also populates this cache in the
-    // background, but this guarantees correctness on the very next tick.
-    // The harness-reported window (tool/Stop hooks), else the last one it
-    // reported for this session and model.
-    const reportedWindow = hookContextWindowSize(stdin);
-    const storedWindow = sessionEntry.harnessContextWindow;
-    const harnessWindow = reportedWindow
-        ?? (model && storedWindow?.model === model ? storedWindow.size : undefined);
-    if (model && reportedWindow !== undefined
-        && (storedWindow?.model !== model || storedWindow.size !== reportedWindow)) {
-        updateSession(key, nowMs, { harnessContextWindow: { model, size: reportedWindow } });
-    }
-    if (model && harnessWindow === undefined && readCachedMaxInputTokens(model) === null) {
-        try { await fetchAndCacheMaxInputTokens(model); } catch { /* fall through to 200k */ }
-    }
+        // If we have a model id but no cached max_input_tokens yet, fetch it now so
+        // this tick reports an accurate context %. One accurate tick beats one wrong
+        // one, and the fetch happens at most once per model (the cache is eternal).
+        // This must run for every event, not just SessionStart: a model first seen
+        // mid-session (a model switch, or a resume/compact SessionStart that omits
+        // `model`) would otherwise stay on the 200k fallback for the rest of the
+        // session. The PostToolUse refresh also populates this cache in the
+        // background, but this guarantees correctness on the very next tick.
+        // The harness-reported window (tool/Stop hooks), else the last one it
+        // reported for this session and model.
+        const reportedWindow = hookContextWindowSize(stdin);
+        const storedWindow = sessionEntry.harnessContextWindow;
+        const harnessWindow = reportedWindow
+            ?? (model && storedWindow?.model === model ? storedWindow.size : undefined);
+        if (model && reportedWindow !== undefined
+            && (storedWindow?.model !== model || storedWindow.size !== reportedWindow)) {
+            updateSession(key, nowMs, { harnessContextWindow: { model, size: reportedWindow } });
+        }
+        if (model && harnessWindow === undefined && readCachedMaxInputTokens(model) === null) {
+            try { await fetchAndCacheMaxInputTokens(model); } catch { /* fall through to 200k */ }
+        }
 
-    const usableWindow = resolveUsableContextWindow(model, cfg.context_window_size, harnessWindow);
-    const ctxPct = ctxTokens ? contextPercent(ctxTokens.contextLength, usableWindow) : null;
+        // Claude Code's `auto` window on a native-1M model is 400K (2.1.334+), but
+        // some sessions on auto still run to 1M (a resume already past 400K, a
+        // scheduled task, an older Claude Code, a size the hook cannot see). A
+        // reading past 400K with no compaction proves it. The session remembers
+        // that for its model until it compacts, so a reading that later dips under
+        // 400K without a compaction does not flip the meter back.
+        const modelKey = model ? canonicalModelId(model) : undefined;
+        const wasRaised = modelKey !== undefined && sessionEntry.autoWindowRaised === modelKey
+            && !isCompactStart && ctxTokens?.fromCompactBoundary !== true;
+        const sessionWindow = resolveSessionWindow(model, cfg.context_window_size, harnessWindow, ctxTokens, wasRaised, process.env.CLAUDE_PROJECT_DIR ?? cwd);
+        const raisedFor = sessionWindow.raised ? modelKey : undefined;
+        if (sessionEntry.autoWindowRaised !== raisedFor) updateSession(key, nowMs, { autoWindowRaised: raisedFor });
+        // Once per raise, held until a tick that is not a Stop (a Stop that
+        // carries context re-opens the turn). A critical notice sent on the
+        // 367K scale no longer holds, but only say so if one was sent.
+        const stored = sessionEntry.windowRaisedNote;
+        const pending = raisedFor === undefined ? undefined
+            : !wasRaised ? (sessionEntry.ctxAutoSaveArmed ? 'after-critical' as const : 'plain' as const) : stored;
+        let remaining = pending;
+        if (pending !== undefined && event !== 'Stop') {
+            windowRaisedNote = WINDOW_RAISED_NOTE + (pending === 'after-critical' ? WINDOW_RAISED_AFTER_CRITICAL : '');
+            remaining = undefined;
+        }
+        if (remaining !== stored) updateSession(key, nowMs, { windowRaisedNote: remaining });
+        const usableWindow = sessionWindow.tokens;
+        ctxPct = ctxTokens ? contextPercent(ctxTokens.contextLength, usableWindow) : null;
+    }
 
     let usage: UsageData | null = readUsageCacheFile({ verifyTokenHash: event === 'SessionStart' });
     if (event === 'SessionStart' && (usage === null || hasStaleReset(usage))) {
@@ -247,11 +302,14 @@ async function main(): Promise<void> {
             updateSession(key, nowMs, { ctxAutoSaveArmed: false });
         }
         if (ctxReading && ctxReading.level === 'critical' && !armed) {
-            // readAutoCompactEnabled() is an fs read; only on the rare tick
+            // The window resolution above reads the settings files on every
+            // main-thread tick; this repeats that read, only on the rare tick
             // that actually fires the directive.
             ctxAutoSaveDirective = formatCtxAutoSaveDirective(snap, {
                 mainThread: isMainThread,
-                autoCompact: readAutoCompactEnabled()
+                autoCompact: readAutoCompactEnabled(process.env.CLAUDE_PROJECT_DIR ?? cwd),
+                resumeMode: cfg.checkpoint.resume_mode,
+                resumeAfterClear: cfg.checkpoint.resume_after_clear
             });
             updateSession(key, nowMs, { ctxAutoSaveArmed: true });
         } else if (ctxReading && ctxReading.level !== 'warn' && ctxReading.level !== 'critical' && armed) {
@@ -462,7 +520,8 @@ async function main(): Promise<void> {
                         // Harness registry first (survives /clear + resume); transcript scan as fallback.
                         legacyCron: keepaliveStateFromCrons(stdin.session_crons, KEEPALIVE_MARKER) ?? scanLegacyKeepaliveCron(stdin.transcript_path),
                         waiter: { command: waiterCommand(sessionId), description: WAITER_DESCRIPTION },
-                        cacheTtl: configuredCacheTtl(cwd)
+                        cacheTtl: configuredCacheTtl(cwd),
+                        unattended: isUnattended()
                     });
                     if (ka.directive) {
                         if (stopLines.length > 0) stopLines.push('');
@@ -475,7 +534,7 @@ async function main(): Promise<void> {
         if (stopLines.length > 0) injection = stopLines.join('\n');
     }
 
-    const fullText = [sessionStartBlock, injection].filter(s => s && s.trim() !== '').join('\n\n');
+    const fullText = [sessionStartBlock, windowRaisedNote, injection].filter(s => s && s.trim() !== '').join('\n\n');
 
     if (fullText.trim() === '') {
         emitEmpty();
@@ -488,6 +547,17 @@ async function main(): Promise<void> {
 function configuredCacheTtl(cwd: string) {
     const setting = readPromptCacheTtlSetting(getClaudeConfigDir(), process.env.CLAUDE_PROJECT_DIR ?? cwd);
     return mainCacheTtl(process.env, setting).ttl;
+}
+
+/**
+ * Claude Code sets CLAUDE_CODE_SESSION_ATTENDED on every hook: '1' in the
+ * terminal, the desktop app and VS Code, '0' in `claude -p` and SDK runs, set
+ * afresh for a run started inside another session. Undocumented (observed on
+ * 2.1.345 to 2.1.352; the app and VS Code through their entrypoint names), so
+ * only an explicit '0' counts: without it keepalive works as if attended.
+ */
+function isUnattended(): boolean {
+    return process.env.CLAUDE_CODE_SESSION_ATTENDED === '0';
 }
 
 /**
@@ -538,7 +608,8 @@ function keepaliveTurnGuidance(stdin: HookStdin, cfg: ReturnType<typeof loadConf
             waiterAlive: isWaiterAlive(sessionId),
             legacyCron: legacy,
             waiter: { command: waiterCommand(sessionId), description: WAITER_DESCRIPTION },
-            cacheTtl: configuredCacheTtl(cwd)
+            cacheTtl: configuredCacheTtl(cwd),
+            unattended: isUnattended()
         });
         if (ka.directive) {
             lines.push(ka.directive);
@@ -800,7 +871,9 @@ function firstGoalLine(body: string): string | undefined {
     const goalMatch = /(^|\n)## Goal\s*\n([\s\S]*?)(?=\n## |\n*$)/.exec(body);
     if (!goalMatch) return undefined;
     const goal = (goalMatch[2] ?? '').trim();
-    return goal ? goal.split('\n')[0] : undefined;
+    const first = goal.split('\n')[0] ?? '';
+    // A very long goal must not push out the "run resume" line.
+    return first ? (first.length > 300 ? `${first.slice(0, 300 - 7)}[…cut]` : first) : undefined;
 }
 
 function ageLabel(createdAt: string): string {
@@ -808,6 +881,24 @@ function ageLabel(createdAt: string): string {
     if (Number.isNaN(created)) return '';
     const days = (Date.now() - created) / (24 * 60 * 60 * 1000);
     return `${days.toFixed(1)}d`;
+}
+
+/** After /clear: tell the fresh session to resume the checkpoint the cleared
+ *  session saved. '' when that session saved none (the caller falls back to the
+ *  usual banner); never another session's checkpoint. */
+export function buildClearContext(cwd: string, checkpointDirName: string, clearedSessionId: string, nowMs: number): string {
+    const mine = listActive(cwd, checkpointDirName)
+        .filter(c => typeof c.frontmatter.session_id === 'string' && c.frontmatter.session_id === clearedSessionId)
+        .sort((a, b) => Date.parse(b.frontmatter.created_at) - Date.parse(a.frontmatter.created_at))[0];
+    if (!mine) return '';
+    const lane = laneOf(mine.frontmatter);
+    const relPath = mine.path.startsWith(cwd) ? mine.path.slice(cwd.length + 1) : mine.path;
+    const lines = [
+        `🔁 This session was cleared after checkpoint "${lane}" was saved (${agoLabel(mine.frontmatter.created_at, nowMs)}, ${relPath}). Run \`pacekeeper-checkpoint resume ${lane} --session-id "$CLAUDE_CODE_SESSION_ID"\` now and continue from its "Next", unless the user's message asks for something else. Anything done after it was saved is not in it.`
+    ];
+    const handoffLines = formatHandoffLines(listHandoffs(cwd, checkpointDirName), checkpointDirName);
+    if (handoffLines.length > 0) lines.push('', ...handoffLines);
+    return lines.join('\n');
 }
 
 export function buildSessionStartContext(cwd: string, checkpointDirName: string): string {
@@ -896,10 +987,8 @@ export function buildPostCompactContext(
     const lines: string[] = [];
     if (ckpt) {
         const relPath = ckpt.path.startsWith(cwd) ? ckpt.path.slice(cwd.length + 1) : ckpt.path;
-        let body = ckpt.body;
-        if (body.length > bodyCap) {
-            body = `${body.slice(0, bodyCap)}\n\n[… truncated; full text in ${relPath}]`;
-        }
+        const view = budgetMarkdown(ckpt.body, bodyCap);
+        const body = view.shortened ? `${view.text}\n[shortened; full text in ${relPath}]` : view.text;
         lines.push(
             `🔁 Context was just compacted. The summary above is lossy; this is the checkpoint saved this session (lane ${laneOf(ckpt.frontmatter)}, ${agoLabel(ckpt.frontmatter.created_at, nowMs)}, ${relPath}):`,
             '',
@@ -935,11 +1024,8 @@ async function buildSubagentStartContext(
     touchSession(key, nowMs);
 
     const usage = readUsageCacheFile();
-    const ctxTokens = stdin.transcript_path ? readContextTokens(stdin.transcript_path) : null;
-    const model = stdin.model ?? ctxTokens?.model ?? (stdin.transcript_path ? readMostRecentModel(stdin.transcript_path) : null) ?? undefined;
-    const usableWindow = resolveUsableContextWindow(model, cfg.context_window_size, hookContextWindowSize(stdin));
-    const ctxPct = ctxTokens ? contextPercent(ctxTokens.contextLength, usableWindow) : null;
-    const snap = computeSnapshot({ contextPercent: ctxPct, usage }, cfg);
+    // The transcript_path of a subagent hook is the parent's: no ctx reading.
+    const snap = computeSnapshot({ contextPercent: null, usage }, cfg);
 
     const five = snap.readings.find(r => r.meter === 'five_hour');
     // A stale reading is the ENDED block's percent — treat as fresh-block 0.
@@ -1028,8 +1114,23 @@ function formatDispatchAdvisory(snap: Snapshot): string | null {
  * post-compaction SessionStart, and with auto-compaction off there is no
  * compaction to wait for — the session stops at the limit instead.
  */
-function formatCtxAutoSaveDirective(snap: Snapshot, opts: { mainThread: boolean; autoCompact: boolean }): string {
+export function formatCtxAutoSaveDirective(
+    snap: Snapshot,
+    opts: { mainThread: boolean; autoCompact: boolean; resumeMode?: 'compact' | 'clear'; resumeAfterClear?: boolean }
+): string {
     const status = formatStatusLine(snap);
+    if (opts.resumeMode === 'clear' && opts.mainThread && opts.autoCompact) {
+        const after = opts.resumeAfterClear
+            ? 'the fresh session is told to resume it'
+            : 'then they run /cc-pacekeeper:checkpoint resume in the fresh session';
+        return [
+            status,
+            '',
+            '🛑 Context window at critical — save now, do not ask: run /cc-pacekeeper:checkpoint save immediately.',
+            `Then finish only the step already in progress (start nothing new, dispatch no subagents), save again with what changed, and tell the user the checkpoint is ready and they can run /clear for a fresh session: ${after}.`,
+            'If the user keeps working instead, keep to small steps; Claude Code compacts at the limit as usual.'
+        ].join('\n');
+    }
     const tail = opts.autoCompact
         ? `, then continue on small steps until compaction runs.${opts.mainThread ? ' Do not start a new session for this: when Claude Code compacts, pacekeeper re-injects this checkpoint.' : ''}`
         : ', then start a fresh session from that checkpoint before the context limit — auto-compaction is off in this session, so the limit ends the session instead of compacting.';
